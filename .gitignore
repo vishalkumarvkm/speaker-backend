@@ -4,3 +4,4 @@ __pycache__/
 *.pyc
 *.log
 face-service/face_data/
+pyrefly.toml
