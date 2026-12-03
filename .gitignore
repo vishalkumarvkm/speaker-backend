@@ -1,0 +1,6 @@
+.env
+.venv/
+__pycache__/
+*.pyc
+*.log
+face-service/face_data/

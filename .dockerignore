@@ -1,0 +1,11 @@
+.venv
+__pycache__
+*.pyc
+*.log
+.env
+test.mp3
+test_tts.py
+camera.html
+face-service/face_data
+deploy
+pyrightconfig.json
