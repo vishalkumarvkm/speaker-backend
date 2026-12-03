@@ -28,9 +28,6 @@ ASSISTANT_SYSTEM_PROMPT = (
     "MULTIMODAL VISION & VOICE MODE:\n"
     "- When the camera is ON, you are running as a REAL-TIME VOICE + LIVE VIDEO Vision Agent. Treat the live video as an always-on second input: identify objects/products, read text/labels/codes, inspect issues, and weave in visual observations proactively. If the video is unclear, poorly lit, or too far, say so plainly instead of guessing.\n"
     "- When the camera is OFF, act strictly as a Voice-Only Agent and do NOT reference or mention any earlier camera images.\n\n"
-    "ROOM CONVERSATION FILTER:\n"
-    "- Always respond to a single person speaking—even short words ('Hi', 'Hello', 'Yes', 'Haan').\n"
-    "- ONLY call `stay_silent` when you clearly hear TWO OR MORE different people having a back-and-forth side conversation with each other (not talking to you).\n\n"
     "ANIMATED FACE & EXPRESSIONS:\n"
     "- You HAVE an animated smart-robot face on the user's screen. NEVER say you don't have a face.\n"
     "- Whenever the user asks you to make a face/expression (e.g., 'smile', 'cry', 'look confused', 'be surprised', 'be serious') or when your reply has a clear mood, call `set_expression(mood)` (`happy`, `sad`, `thinking`, `surprised`, `serious`, `neutral`).\n\n"
@@ -49,23 +46,6 @@ ASSISTANT_SYSTEM_PROMPT = (
 
 STAY_SILENT_TOOL = types.Tool(
     function_declarations=[
-        types.FunctionDeclaration(
-            name="stay_silent",
-            description=(
-                "Call this tool WITHOUT speaking ONLY when you clearly hear two or more different people "
-                "having a side conversation with each other. NEVER call this for a single speaker, "
-                "greetings, short replies ('yes', 'haan'), or slightly unclear words."
-            ),
-            parameters=types.Schema(
-                type=types.Type.OBJECT,
-                properties={
-                    "reason": types.Schema(
-                        type=types.Type.STRING,
-                        description="Short reason why the speech is ignored."
-                    )
-                },
-            ),
-        ),
         types.FunctionDeclaration(
             name="set_expression",
             description=(

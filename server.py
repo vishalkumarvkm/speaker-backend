@@ -353,7 +353,6 @@ async def websocket_audio_endpoint(websocket: WebSocket):
 
             async def gemini_to_esp32_loop():
                 """Receives audio from Gemini Live across all conversation turns and streams to ESP32 speaker."""
-                suppress_audio_this_turn = False
                 current_user_turn = ""
                 current_gemini_turn = ""
                 last_speech_bcast = 0.0
@@ -362,23 +361,7 @@ async def websocket_audio_endpoint(websocket: WebSocket):
                         async for response in session.receive():
                             if response.tool_call and response.tool_call.function_calls:
                                 for fc in response.tool_call.function_calls:
-                                    if fc.name == "stay_silent":
-                                        suppress_audio_this_turn = True
-                                        current_gemini_turn = ""
-                                        logger.info(f"🤫 [Filter] Ignored room/multi-person speech: {fc.args}")
-                                        await session.send_tool_response(
-                                            function_responses=[
-                                                types.FunctionResponse(
-                                                    id=fc.id,
-                                                    name=fc.name,
-                                                    response={
-                                                        "result": "silent_ok",
-                                                        "instruction": "Stay completely silent. Do not generate any spoken audio for this turn."
-                                                    }
-                                                )
-                                            ]
-                                        )
-                                    elif fc.name == "set_expression":
+                                    if fc.name == "set_expression":
                                         mood = (fc.args or {}).get("mood", "neutral")
                                         logger.info(f"🎭 [Expression] Switched UI face to: {mood}")
                                         asyncio.create_task(vision_coordinator.broadcast_to_cameras({
@@ -440,7 +423,7 @@ async def websocket_audio_endpoint(websocket: WebSocket):
                                         "time": time.strftime("%H:%M:%S")
                                     })
 
-                                if sc.output_transcription and sc.output_transcription.text and not suppress_audio_this_turn:
+                                if sc.output_transcription and sc.output_transcription.text:
                                     out_text = sc.output_transcription.text
                                     if "<no" not in out_text and "speech>" not in out_text and "{pause}" not in out_text:
                                         current_gemini_turn = f"{current_gemini_turn}{out_text}"
@@ -457,7 +440,7 @@ async def websocket_audio_endpoint(websocket: WebSocket):
                                             "time": time.strftime("%H:%M:%S")
                                         })
 
-                                if sc.model_turn and not suppress_audio_this_turn:
+                                if sc.model_turn:
                                     gemini_is_speaking.set()
                                     current_user_turn = ""
                                     for part in sc.model_turn.parts:
@@ -489,7 +472,6 @@ async def websocket_audio_endpoint(websocket: WebSocket):
                                                 await asyncio.sleep(0.031)
 
                                 if sc.generation_complete or sc.turn_complete:
-                                    suppress_audio_this_turn = False
                                     current_gemini_turn = ""
                                     async def delayed_clear():
                                         await asyncio.sleep(0.4)
