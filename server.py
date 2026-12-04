@@ -41,7 +41,6 @@ from fastapi import (
     WebSocketDisconnect,
 )
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import HTMLResponse
 from google import genai
 from google.genai import types
 
@@ -79,8 +78,6 @@ ECHO_TAIL_SECONDS = float(os.getenv("ECHO_TAIL_SECONDS", "0.35"))
 PLAYBACK_LEAD_SECONDS = float(os.getenv("PLAYBACK_LEAD_SECONDS", "0.02"))
 MAX_UPLOAD_BYTES = int(os.getenv("MAX_UPLOAD_BYTES", str(2 * 1024 * 1024)))
 MAX_FRAME_BYTES = int(os.getenv("MAX_FRAME_BYTES", str(3 * 1024 * 1024)))
-WIFI_UI_PATH = os.getenv("WIFI_UI_PATH", os.path.join(BASE_DIR, "wifi_config_ui.html"))
-CAMERA_UI_PATH = os.path.join(BASE_DIR, "camera.html")
 ALLOWED_ORIGINS = [
     o.strip() for o in os.getenv("ALLOWED_ORIGINS", "*").split(",") if o.strip()
 ] or ["*"]
@@ -281,145 +278,6 @@ def extract_pcm_from_wav(body: bytes) -> bytes:
 
 
 # ==============================================================================
-# Dashboard
-# ==============================================================================
-
-DASHBOARD_HTML = """<!DOCTYPE html>
-<html lang="en">
-<head>
-<meta charset="UTF-8">
-<meta name="viewport" content="width=device-width, initial-scale=1.0">
-<title>Gemini Live Assistant Dashboard</title>
-<style>
-:root { --bg: #f8fafc; --card: #ffffff; --border: #e2e8f0; --text: #0f172a; --muted: #64748b; --primary: #4f46e5; --accent: #7c3aed; }
-* { box-sizing: border-box; margin: 0; padding: 0; font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif; }
-body { background: var(--bg); color: var(--text); padding: 24px; min-height: 100vh; }
-.container { max-width: 900px; margin: 0 auto; }
-.header { display: flex; align-items: center; justify-content: space-between; border-bottom: 1px solid var(--border); padding-bottom: 18px; margin-bottom: 24px; }
-.header h1 { font-size: 24px; font-weight: 700; background: linear-gradient(135deg, #4f46e5, #7c3aed); -webkit-background-clip: text; -webkit-text-fill-color: transparent; }
-.status-pill { display: flex; align-items: center; gap: 8px; padding: 6px 14px; border-radius: 20px; font-size: 13px; font-weight: 600; background: #ecfdf5; color: #065f46; border: 1px solid #a7f3d0; }
-.status-pill.offline { background: #fef2f2; color: #991b1b; border-color: #fecaca; }
-.pulse-dot { width: 8px; height: 8px; border-radius: 50%; background: #10b981; animation: pulse 2s infinite; }
-.offline .pulse-dot { background: #ef4444; animation: none; }
-@keyframes pulse { 0%,100% { opacity: 1; transform: scale(1); } 50% { opacity: 0.4; transform: scale(1.3); } }
-.grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(200px, 1fr)); gap: 16px; margin-bottom: 24px; }
-.card { background: var(--card); border: 1px solid var(--border); border-radius: 14px; padding: 18px; box-shadow: 0 1px 3px rgba(0,0,0,0.05); }
-.card-title { font-size: 12px; font-weight: 600; text-transform: uppercase; letter-spacing: 0.5px; color: var(--muted); margin-bottom: 6px; }
-.card-value { font-size: 18px; font-weight: 700; }
-.chat-section { background: var(--card); border: 1px solid var(--border); border-radius: 14px; padding: 20px; box-shadow: 0 1px 3px rgba(0,0,0,0.05); }
-.chat-header { display: flex; align-items: center; justify-content: space-between; margin-bottom: 16px; border-bottom: 1px solid var(--border); padding-bottom: 12px; }
-.chat-title { font-size: 16px; font-weight: 600; }
-.chat-feed { display: flex; flex-direction: column; gap: 12px; max-height: 420px; overflow-y: auto; padding-right: 6px; }
-.bubble { max-width: 80%; padding: 12px 16px; border-radius: 12px; font-size: 14px; line-height: 1.5; white-space: pre-wrap; overflow-wrap: anywhere; }
-.bubble-user { align-self: flex-end; background: #e0e7ff; color: #1e1b4b; border-bottom-right-radius: 2px; }
-.bubble-gemini { align-self: flex-start; background: #f8fafc; border: 1px solid var(--border); border-left: 3px solid var(--accent); border-bottom-left-radius: 2px; }
-.bubble-meta { font-size: 11px; opacity: 0.7; margin-top: 4px; }
-.setup-banner { background: linear-gradient(135deg, #eef2ff, #faf5ff); border: 1px solid #c7d2fe; border-radius: 12px; padding: 16px 20px; margin-bottom: 24px; display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 12px; }
-.setup-banner.vision { background: linear-gradient(135deg, #e0f2fe, #f0fdf4); border-color: #bae6fd; }
-.setup-banner .sub { font-size: 13px; color: var(--muted); margin-top: 2px; }
-.btn-setup { background: var(--primary); color: #fff; padding: 8px 16px; border-radius: 8px; text-decoration: none; font-size: 13px; font-weight: 600; box-shadow: 0 2px 4px rgba(79, 70, 229, 0.2); }
-.btn-setup.vision { background: #0284c7; box-shadow: 0 2px 4px rgba(2, 132, 199, 0.25); }
-.btn-setup:hover { opacity: 0.95; }
-.empty-msg { text-align: center; color: var(--muted); padding: 40px 0; font-size: 14px; }
-</style>
-</head>
-<body>
-<div class="container">
-  <div class="header">
-    <h1>⚡ Gemini Live Assistant</h1>
-    <div class="status-pill" id="pill"><div class="pulse-dot"></div><span id="pill-text">Live Relay Online</span></div>
-  </div>
-
-  <div class="setup-banner vision">
-    <div>
-      <strong style="color:#0369a1;">👀 Vision Eye: Laptop &amp; Mobile Camera</strong>
-      <div class="sub">Turn your phone or laptop camera into the eyes of your ESP32 speaker.</div>
-    </div>
-    <a href="/camera" class="btn-setup vision">Launch Camera Eyes 📷</a>
-  </div>
-
-  <div class="setup-banner">
-    <div>
-      <strong>Configure Speaker Wi-Fi &amp; Settings</strong>
-      <div class="sub">If your Wi-Fi changes, connect to 'speaker' or open the setup portal.</div>
-    </div>
-    <a href="/wifi" class="btn-setup">Open Wi-Fi Setup Tool ↗</a>
-  </div>
-
-  <div class="grid">
-    <div class="card"><div class="card-title">Live Model</div><div class="card-value" id="model-val">-</div></div>
-    <div class="card"><div class="card-title">Camera Eye</div><div class="card-value" id="cameras-online">0 Connected</div></div>
-    <div class="card"><div class="card-title">Active Voice</div><div class="card-value" id="voice-val">-</div></div>
-    <div class="card"><div class="card-title">Connected Speakers</div><div class="card-value" id="speakers-online">0 Active</div></div>
-  </div>
-
-  <div class="chat-section">
-    <div class="chat-header">
-      <div class="chat-title">🗣️ Live Conversation Stream</div>
-      <span style="font-size:12px;color:var(--muted);">Sub-second voice turns</span>
-    </div>
-    <div class="chat-feed" id="chatFeed">
-      <div class="empty-msg">Waiting for speech... Speak into the ESP32 microphone to start!</div>
-    </div>
-  </div>
-</div>
-
-<script>
-let lastSnapshot = "";
-let busy = false;
-
-function renderTranscripts(data) {
-  const snap = JSON.stringify(data);
-  if (snap === lastSnapshot) return;          // nothing changed: don't rebuild the DOM
-  lastSnapshot = snap;
-  const feed = document.getElementById('chatFeed');
-  const stick = feed.scrollTop + feed.clientHeight >= feed.scrollHeight - 40;
-  feed.replaceChildren();
-  data.forEach(item => {
-    const b = document.createElement('div');
-    b.className = 'bubble bubble-' + (item.role === 'user' ? 'user' : 'gemini');
-    const body = document.createElement('div');
-    body.textContent = (item.role === 'user' ? '🗣️ ' : '✨ ') + item.text;   // textContent => no XSS
-    const meta = document.createElement('div');
-    meta.className = 'bubble-meta';
-    meta.textContent = item.time;
-    b.append(body, meta);
-    feed.appendChild(b);
-  });
-  if (stick) feed.scrollTop = feed.scrollHeight;
-}
-
-async function refresh() {
-  if (busy) return;
-  busy = true;
-  const pill = document.getElementById('pill');
-  try {
-    const [t, s] = await Promise.all([
-      fetch('/api/transcripts').then(r => r.json()),
-      fetch('/api/status').then(r => r.json()),
-    ]);
-    if (t.length) renderTranscripts(t);
-    document.getElementById('model-val').textContent = s.model;
-    document.getElementById('voice-val').textContent = s.voice;
-    document.getElementById('speakers-online').textContent = s.connected_speakers + ' Active';
-    document.getElementById('cameras-online').textContent = s.connected_cameras + ' Connected';
-    pill.classList.remove('offline');
-    document.getElementById('pill-text').textContent = 'Live Relay Online';
-  } catch (e) {
-    pill.classList.add('offline');
-    document.getElementById('pill-text').textContent = 'Relay Offline';
-  } finally {
-    busy = false;
-  }
-}
-setInterval(refresh, 1000);
-refresh();
-</script>
-</body>
-</html>
-"""
-
-# ==============================================================================
 # App
 # ==============================================================================
 
@@ -448,26 +306,14 @@ app.add_middleware(
 )
 
 
-def _serve_file(path: str, missing_msg: str) -> HTMLResponse:
-    if os.path.isfile(path):
-        with open(path, "r", encoding="utf-8") as f:
-            return HTMLResponse(content=f.read())
-    return HTMLResponse(content=f"<h2>{missing_msg}</h2>", status_code=404)
-
-
-@app.get("/", response_class=HTMLResponse)
+@app.get("/")
 def read_root():
-    return HTMLResponse(content=DASHBOARD_HTML)
-
-
-@app.get("/camera", response_class=HTMLResponse)
-def camera_page():
-    return _serve_file(CAMERA_UI_PATH, "camera.html not found")
-
-
-@app.get("/wifi", response_class=HTMLResponse)
-def wifi_setup_page():
-    return _serve_file(WIFI_UI_PATH, "Wi-Fi UI not found (set WIFI_UI_PATH)")
+    return {
+        "service": "Pravakta Hardware Backend",
+        "status": "online",
+        "health": "/healthz",
+        "api_status": "/api/status",
+    }
 
 
 @app.get("/healthz")
