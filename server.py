@@ -68,10 +68,6 @@ VOICE_NAME = os.getenv("GEMINI_VOICE", "Aoede")  # Aoede, Charon, Fenrir, Kore, 
 OUTPUT_VOLUME_SCALE = float(os.getenv("OUTPUT_VOLUME_SCALE", "0.3"))
 SILENCE_RMS_THRESHOLD = float(os.getenv("SILENCE_RMS_THRESHOLD", "10.0"))
 SPEECH_PEAK_THRESHOLD = int(os.getenv("SPEECH_PEAK_THRESHOLD", "40"))
-BARGE_IN_RMS_THRESHOLD = float(os.getenv("BARGE_IN_RMS_THRESHOLD", "350.0"))
-BARGE_IN_PEAK_THRESHOLD = int(os.getenv("BARGE_IN_PEAK_THRESHOLD", "950"))
-BARGE_IN_ECHO_RATIO = float(os.getenv("BARGE_IN_ECHO_RATIO", "0.35"))
-BARGE_IN_CONSECUTIVE_FRAMES = int(os.getenv("BARGE_IN_CONSECUTIVE_FRAMES", "3"))
 END_OF_SPEECH_MS = int(os.getenv("END_OF_SPEECH_MS", "280"))
 LIVE_TIMEOUT_SECONDS = float(os.getenv("LIVE_TIMEOUT_SECONDS", "10.0"))
 ECHO_TAIL_SECONDS = float(os.getenv("ECHO_TAIL_SECONDS", "0.35"))
@@ -437,12 +433,8 @@ async def websocket_audio_endpoint(websocket: WebSocket):
     logger.info(f"⚡ [WebSocket] ESP32 Speaker connected from {client_host}")
 
     loop = asyncio.get_running_loop()
-    out_queue: asyncio.Queue = asyncio.Queue()   # items: (bytes, level, rms) or None (= end of turn)
+    out_queue: asyncio.Queue = asyncio.Queue()   # items: (bytes, level) or None (= end of turn)
     gate_until = 0.0                              # speaker playback active until this loop-time
-    active_out_rms = 0.0                          # RMS of the currently playing speaker chunk
-    gemini_generating = False                     # True while Gemini is actively streaming a model_turn
-    barge_in_discarding = False                   # drop stale chunks from interrupted Gemini turn
-    barge_in_discard_deadline = 0.0
     session = None
     registered = False
 
@@ -474,25 +466,17 @@ async def websocket_audio_endpoint(websocket: WebSocket):
                 for off in range(0, len(scaled), OUT_CHUNK_BYTES):
                     chunk = scaled[off:off + OUT_CHUNK_BYTES]
                     rms, _ = calculate_rms(raw[off:off + OUT_CHUNK_BYTES])
-                    scaled_rms, _ = calculate_rms(chunk)
-                    out_queue.put_nowait((chunk, round(min(1.0, rms / 5000.0), 2), scaled_rms))
+                    out_queue.put_nowait((chunk, round(min(1.0, rms / 5000.0), 2)))
 
-            async def flush_playback(notify_esp32: bool = False):
-                nonlocal gate_until, active_out_rms
+            def flush_playback():
+                nonlocal gate_until
                 gate_until = 0.0
-                active_out_rms = 0.0
                 while not out_queue.empty():
                     out_queue.get_nowait()
                 out_queue.put_nowait(None)
-                if notify_esp32:
-                    try:
-                        await websocket.send_text("STOP_AUDIO")
-                    except Exception:
-                        pass
 
             async def gemini_to_queue_loop():
                 """Gemini -> transcripts / tool calls / playback queue."""
-                nonlocal gemini_generating, barge_in_discarding
                 while True:
                     async for response in session.receive():
                         if response.tool_call and response.tool_call.function_calls:
@@ -503,16 +487,11 @@ async def websocket_audio_endpoint(websocket: WebSocket):
                         if not sc:
                             continue
 
-                        if barge_in_discarding and loop.time() > barge_in_discard_deadline:
-                            barge_in_discarding = False
-
                         if sc.interrupted:
                             logger.info("✋ [WebSocket] Gemini turn interrupted")
-                            gemini_generating = False
-                            barge_in_discarding = False
-                            await flush_playback(notify_esp32=True)
+                            flush_playback()
 
-                        if sc.output_transcription and sc.output_transcription.text and not barge_in_discarding:
+                        if sc.output_transcription and sc.output_transcription.text:
                             chunk = sc.output_transcription.text
                             if not any(m in chunk for m in NON_SPEECH_MARKERS):
                                 turn_text = transcripts.append("gemini", chunk)
@@ -522,15 +501,11 @@ async def websocket_audio_endpoint(websocket: WebSocket):
                                 }))
 
                         if sc.model_turn and sc.model_turn.parts:
-                            gemini_generating = True
-                            if not barge_in_discarding:
-                                for part in sc.model_turn.parts:
-                                    if part.inline_data and part.inline_data.data:
-                                        enqueue_audio(part.inline_data.data)
+                            for part in sc.model_turn.parts:
+                                if part.inline_data and part.inline_data.data:
+                                    enqueue_audio(part.inline_data.data)
 
                         if sc.generation_complete or sc.turn_complete:
-                            gemini_generating = False
-                            barge_in_discarding = False
                             transcripts.close("gemini")
                             out_queue.put_nowait(None)
                     # receive() ends after each turn; yield immediately to minimize latency
@@ -538,26 +513,24 @@ async def websocket_audio_endpoint(websocket: WebSocket):
 
             async def playback_loop():
                 """Queue -> ESP32, paced against a monotonic clock (no cumulative drift)."""
-                nonlocal gate_until, active_out_rms
+                nonlocal gate_until
                 next_t = 0.0
                 last_bcast = 0.0
                 while True:
                     item = await out_queue.get()
                     if item is None:
                         next_t = 0.0
-                        active_out_rms = 0.0
                         if vision_coordinator.active_cameras:
                             spawn(vision_coordinator.broadcast_to_cameras({
                                 "type": "speech_state", "speaking": False, "level": 0.0,
                             }))
                         continue
 
-                    chunk, level, chunk_rms = item
+                    chunk, level = item
                     now = loop.time()
                     if next_t < now:
                         next_t = now
                     await websocket.send_bytes(chunk)
-                    active_out_rms = chunk_rms
                     next_t += len(chunk) / 2 / 16000
                     gate_until = next_t + ECHO_TAIL_SECONDS
 
@@ -572,11 +545,9 @@ async def websocket_audio_endpoint(websocket: WebSocket):
                         await asyncio.sleep(delay)
 
             async def esp32_to_gemini_loop():
-                """ESP32 mic -> pre-roll + RMS VAD + adaptive Barge-In -> Gemini."""
-                nonlocal gate_until, barge_in_discarding, barge_in_discard_deadline
+                """ESP32 mic -> pre-roll + RMS VAD -> Gemini."""
                 silence_ms = 0.0
                 speaking_active = False
-                barge_in_streak = 0
                 pre_roll: deque[bytes] = deque(maxlen=3)  # ~96ms pre-speech buffer so word starts aren't clipped
                 while True:
                     msg = await websocket.receive()
@@ -587,40 +558,14 @@ async def websocket_audio_endpoint(websocket: WebSocket):
                     if not pcm or len(pcm) < 64:
                         continue
 
-                    rms, peak = calculate_rms(pcm)
-                    speaker_active = (loop.time() < gate_until) or (not out_queue.empty())
-
-                    if speaker_active and not speaking_active:
-                        # Adaptive barge-in detection: reject speaker's own acoustic echo, trigger on louder human speech
-                        echo_floor = max(BARGE_IN_RMS_THRESHOLD, active_out_rms * BARGE_IN_ECHO_RATIO)
-                        if rms > echo_floor and peak > BARGE_IN_PEAK_THRESHOLD:
-                            barge_in_streak += 1
-                            if barge_in_streak >= BARGE_IN_CONSECUTIVE_FRAMES:
-                                logger.info(
-                                    f"⚡ [Barge-In] User interrupted Gemini "
-                                    f"(rms={rms:.1f}, floor={echo_floor:.1f}, peak={peak})!"
-                                )
-                                barge_in_streak = 0
-                                speaking_active = True
-                                silence_ms = 0.0
-                                if gemini_generating:
-                                    barge_in_discarding = True
-                                    barge_in_discard_deadline = loop.time() + 1.5
-                                await flush_playback(notify_esp32=True)
-                                for pre in pre_roll:
-                                    await session.send_realtime_input(
-                                        audio=types.Blob(data=clean_and_normalize_audio(pre), mime_type="audio/pcm;rate=16000")
-                                    )
-                                pre_roll.clear()
-                                await session.send_realtime_input(
-                                    audio=types.Blob(data=clean_and_normalize_audio(pcm), mime_type="audio/pcm;rate=16000")
-                                )
-                        else:
-                            barge_in_streak = 0
-                            pre_roll.append(pcm)
+                    # Echo gate: ignore the mic while the speaker is (or just was) playing.
+                    if loop.time() < gate_until or not out_queue.empty():
+                        speaking_active = False
+                        silence_ms = 0.0
+                        pre_roll.append(pcm)
                         continue
 
-                    barge_in_streak = 0
+                    rms, peak = calculate_rms(pcm)
                     if rms > SILENCE_RMS_THRESHOLD and peak > SPEECH_PEAK_THRESHOLD:
                         if not speaking_active:
                             speaking_active = True
