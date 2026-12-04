@@ -12,7 +12,8 @@ from google.genai import types
 logger = logging.getLogger("gemini-backend")
 
 FACE_SERVICE_URL = os.getenv("FACE_SERVICE_URL", "http://127.0.0.1:8100").rstrip("/")
-FACE_MIN_INTERVAL = float(os.getenv("FACE_MIN_INTERVAL", "0.3"))       # min seconds between recognition calls
+FACE_MIN_INTERVAL = float(os.getenv("FACE_MIN_INTERVAL", "0.8"))       # min seconds between checks while searching
+FACE_RECOGNIZED_INTERVAL = float(os.getenv("FACE_RECOGNIZED_INTERVAL", "2.5"))  # slower cadence once someone is recognized
 FACE_BACKOFF_SECONDS = float(os.getenv("FACE_BACKOFF_SECONDS", "5"))   # pause after the face service fails
 FACE_RECOGNIZE_TIMEOUT = float(os.getenv("FACE_RECOGNIZE_TIMEOUT", "3"))
 FACE_ADMIN_TIMEOUT = float(os.getenv("FACE_ADMIN_TIMEOUT", "10"))      # enroll / forget can be slower
@@ -135,9 +136,10 @@ class VisionCoordinator:
                 return
             self._face_pending_frame = None
 
+            interval = FACE_RECOGNIZED_INTERVAL if self.recognized_names else FACE_MIN_INTERVAL
             wait = max(
                 self._face_backoff_until - time.monotonic(),
-                self._last_face_check + FACE_MIN_INTERVAL - time.monotonic(),
+                self._last_face_check + interval - time.monotonic(),
             )
             if wait > 0:
                 await asyncio.sleep(wait)

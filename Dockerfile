@@ -15,11 +15,14 @@ RUN pip install --no-cache-dir -r requirements.txt
 # Pre-download InsightFace buffalo_sc model
 RUN python -c "from insightface.app import FaceAnalysis; fa = FaceAnalysis(name='buffalo_sc', providers=['CPUExecutionProvider']); fa.prepare(ctx_id=-1, det_size=(640, 640))"
 
-COPY prompts.py vision.py server.py ./
+COPY prompts.py company_knowledge.py vision.py server.py ./
 COPY face-service/app.py ./face-service/app.py
 COPY start.sh ./start.sh
 RUN chmod +x ./start.sh && mkdir -p /app/data
 
 EXPOSE 8008
+
+HEALTHCHECK --interval=60s --timeout=5s --start-period=15s --retries=3 \
+    CMD python -c "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8008/healthz', timeout=3); urllib.request.urlopen('http://127.0.0.1:8100/health', timeout=3)" || exit 1
 
 CMD ["./start.sh"]

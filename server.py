@@ -27,6 +27,10 @@ from contextlib import asynccontextmanager
 from urllib.parse import quote
 
 import miniaudio
+try:
+    import numpy as np
+except ImportError:
+    np = None  # Pure-Python fallback when running outside Docker without numpy
 from dotenv import load_dotenv
 from fastapi import (
     FastAPI,
@@ -43,9 +47,9 @@ from google.genai import types
 
 from prompts import (
     ASSISTANT_SYSTEM_PROMPT,
+    ASSISTANT_TOOLS,
     OPENING_VISION_GREETING,
     OPENING_VOICE_GREETING,
-    STAY_SILENT_TOOL,
 )
 from vision import vision_coordinator
 
@@ -63,16 +67,23 @@ BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 LIVE_MODEL = os.getenv("GEMINI_LIVE_MODEL", "gemini-3.8-live")
 VOICE_NAME = os.getenv("GEMINI_VOICE", "Aoede")  # Aoede, Charon, Fenrir, Kore, Puck
 OUTPUT_VOLUME_SCALE = float(os.getenv("OUTPUT_VOLUME_SCALE", "0.3"))
-SILENCE_RMS_THRESHOLD = float(os.getenv("SILENCE_RMS_THRESHOLD", "15.0"))
-SPEECH_PEAK_THRESHOLD = int(os.getenv("SPEECH_PEAK_THRESHOLD", "60"))
-END_OF_SPEECH_MS = int(os.getenv("END_OF_SPEECH_MS", "400"))
+SILENCE_RMS_THRESHOLD = float(os.getenv("SILENCE_RMS_THRESHOLD", "10.0"))
+SPEECH_PEAK_THRESHOLD = int(os.getenv("SPEECH_PEAK_THRESHOLD", "40"))
+BARGE_IN_RMS_THRESHOLD = float(os.getenv("BARGE_IN_RMS_THRESHOLD", "350.0"))
+BARGE_IN_PEAK_THRESHOLD = int(os.getenv("BARGE_IN_PEAK_THRESHOLD", "950"))
+BARGE_IN_ECHO_RATIO = float(os.getenv("BARGE_IN_ECHO_RATIO", "0.35"))
+BARGE_IN_CONSECUTIVE_FRAMES = int(os.getenv("BARGE_IN_CONSECUTIVE_FRAMES", "3"))
+END_OF_SPEECH_MS = int(os.getenv("END_OF_SPEECH_MS", "280"))
 LIVE_TIMEOUT_SECONDS = float(os.getenv("LIVE_TIMEOUT_SECONDS", "10.0"))
-ECHO_TAIL_SECONDS = float(os.getenv("ECHO_TAIL_SECONDS", "0.4"))
-PLAYBACK_LEAD_SECONDS = float(os.getenv("PLAYBACK_LEAD_SECONDS", "0.06"))
+ECHO_TAIL_SECONDS = float(os.getenv("ECHO_TAIL_SECONDS", "0.35"))
+PLAYBACK_LEAD_SECONDS = float(os.getenv("PLAYBACK_LEAD_SECONDS", "0.02"))
 MAX_UPLOAD_BYTES = int(os.getenv("MAX_UPLOAD_BYTES", str(2 * 1024 * 1024)))
 MAX_FRAME_BYTES = int(os.getenv("MAX_FRAME_BYTES", str(3 * 1024 * 1024)))
 WIFI_UI_PATH = os.getenv("WIFI_UI_PATH", os.path.join(BASE_DIR, "wifi_config_ui.html"))
 CAMERA_UI_PATH = os.path.join(BASE_DIR, "camera.html")
+ALLOWED_ORIGINS = [
+    o.strip() for o in os.getenv("ALLOWED_ORIGINS", "*").split(",") if o.strip()
+] or ["*"]
 
 PCM_BYTES_PER_MS = 32  # 16 kHz * 2 bytes / 1000
 OUT_CHUNK_BYTES = 1024  # 32 ms of 16 kHz PCM16
@@ -107,9 +118,8 @@ def build_live_config() -> types.LiveConnectConfig:
                 prebuilt_voice_config=types.PrebuiltVoiceConfig(voice_name=VOICE_NAME)
             )
         ),
-        input_audio_transcription=types.AudioTranscriptionConfig(),
         output_audio_transcription=types.AudioTranscriptionConfig(),
-        tools=[STAY_SILENT_TOOL],
+        tools=[ASSISTANT_TOOLS],
         system_instruction=types.Content(parts=[types.Part(text=ASSISTANT_SYSTEM_PROMPT)]),
     )
 
@@ -181,11 +191,20 @@ def _clamp(v: int) -> int:
     return -32768 if v < -32768 else 32767 if v > 32767 else v
 
 
+_PCM_LE_DTYPE = np.dtype("<i2") if np is not None else None
+
+
 def calculate_rms(pcm: bytes) -> tuple[float, int]:
     """RMS level and peak amplitude of 16-bit PCM."""
-    samples = _to_samples(pcm)
-    if not samples:
+    usable = len(pcm) & ~1
+    if usable < 2:
         return 0.0, 0
+    if np is not None:
+        arr = np.frombuffer(pcm, dtype=_PCM_LE_DTYPE, count=usable // 2).astype(np.float32)
+        rms = float(np.sqrt(np.mean(arr * arr)))
+        peak = int(np.max(np.abs(arr)))
+        return rms, peak
+    samples = _to_samples(pcm)
     rms = math.sqrt(sum(s * s for s in samples) / len(samples))
     peak = max(abs(s) for s in samples)
     return rms, peak
@@ -193,14 +212,31 @@ def calculate_rms(pcm: bytes) -> tuple[float, int]:
 
 def scale_volume(pcm: bytes, scale: float = 0.4) -> bytes:
     """Scale output volume to avoid distortion on the small speaker."""
-    if scale >= 1.0 or scale <= 0 or len(pcm) < 2:
+    usable = len(pcm) & ~1
+    if scale >= 1.0 or scale <= 0 or usable < 2:
         return pcm
+    if np is not None:
+        arr = np.frombuffer(pcm, dtype=_PCM_LE_DTYPE, count=usable // 2).astype(np.float32)
+        return np.clip(arr * scale, -32768.0, 32767.0).astype(_PCM_LE_DTYPE).tobytes()
     samples = _to_samples(pcm)
     return _to_bytes(array("h", (_clamp(int(s * scale)) for s in samples)))
 
 
 def clean_and_normalize_audio(pcm: bytes) -> bytes:
     """Remove DC bias and lift very quiet signals without clipping."""
+    usable = len(pcm) & ~1
+    if usable < 2:
+        return pcm
+    if np is not None:
+        arr = np.frombuffer(pcm, dtype=_PCM_LE_DTYPE, count=usable // 2).astype(np.float32)
+        arr = arr - float(np.mean(arr))
+        peak = float(np.max(np.abs(arr)))
+        if peak < 10.0:
+            return pcm
+        if peak < 12000.0:
+            gain = min(6.0, 14000.0 / peak)
+            arr = arr * gain
+        return np.clip(arr, -32768.0, 32767.0).astype(_PCM_LE_DTYPE).tobytes()
     samples = _to_samples(pcm)
     if not samples:
         return pcm
@@ -397,6 +433,7 @@ async def lifespan(app: FastAPI):
             f"| Modes: WebSocket (/ws/audio) & HTTP (/api/chat-audio) & Dashboard (/)"
         )
     yield
+    await vision_coordinator.close()
 
 
 app = FastAPI(title="ESP32-S3 Gemini Live Real-Time Voicebot", lifespan=lifespan)
@@ -404,7 +441,7 @@ app = FastAPI(title="ESP32-S3 Gemini Live Real-Time Voicebot", lifespan=lifespan
 # Wildcard origins cannot be combined with credentials, so credentials are off.
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["*"],
+    allow_origins=ALLOWED_ORIGINS,
     allow_credentials=False,
     allow_methods=["*"],
     allow_headers=["*"],
@@ -466,22 +503,51 @@ def get_transcripts():
 # Tool-call handling
 # ==============================================================================
 
+LEADS_PATH = os.path.join(
+    os.getenv("FACE_DATA_DIR", os.path.join(BASE_DIR, "face-service", "face_data")),
+    "leads.jsonl",
+)
+
+
+def _save_lead(args: dict) -> dict:
+    full_name = " ".join(str(args.get("full_name") or "").split())
+    email = str(args.get("email") or "").strip()
+    digits = "".join(ch for ch in str(args.get("phone") or "") if ch.isdigit())
+    phone = digits[-10:] if len(digits) >= 10 else digits
+    industry = " ".join(str(args.get("industry") or "").split())
+
+    if not full_name:
+        return {"status": "error", "message": "Full name is required."}
+    if "@" not in email or "." not in email.split("@", 1)[-1]:
+        return {"status": "error", "message": "Please provide and confirm a valid email address."}
+    if len(phone) != 10:
+        return {"status": "error", "message": "Phone number must be a valid 10-digit mobile number."}
+
+    record = {
+        "full_name": full_name,
+        "email": email,
+        "phone": phone,
+        "industry": industry,
+        "captured_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+    }
+    os.makedirs(os.path.dirname(LEADS_PATH), exist_ok=True)
+    with open(LEADS_PATH, "a", encoding="utf-8") as f:
+        f.write(json.dumps(record, ensure_ascii=False) + "\n")
+    logger.info(f"📋 [Lead] Captured: {full_name} <{email}> ({phone})")
+    return {"status": "captured", "message": "Lead saved and Pravakta team notified."}
+
+
 async def handle_tool_calls(session, tool_call):
     """Run every function call and answer them all in ONE tool response.
 
-    Unknown tools (e.g. the stay-silent tool) still get an answer; otherwise
-    Gemini waits forever for a response that never comes.
+    Unknown tools still get an answer; otherwise Gemini waits forever for a response
+    that never comes.
     """
     responses = []
     for fc in tool_call.function_calls:
         args = fc.args or {}
         try:
-            if fc.name == "set_expression":
-                mood = args.get("mood", "neutral")
-                logger.info(f"🎭 [Expression] Switched UI face to: {mood}")
-                spawn(vision_coordinator.broadcast_to_cameras({"type": "expression", "mood": mood}))
-                result = {"result": "expression_updated", "mood": mood}
-            elif fc.name == "remember_person":
+            if fc.name == "remember_person":
                 name = (args.get("name") or "").strip()
                 logger.info(f"🪪 [Face] Enrolling person: {name}")
                 result = await vision_coordinator.enroll_last_frame(name)
@@ -489,6 +555,8 @@ async def handle_tool_calls(session, tool_call):
                 name = (args.get("name") or "").strip()
                 logger.info(f"🗑️ [Face] Forgetting person: {name}")
                 result = await vision_coordinator.forget_person(name)
+            elif fc.name == "capture_lead_and_send_email":
+                result = _save_lead(args)
             else:
                 logger.info(f"🔧 [Tool] {fc.name}({args})")
                 result = {"result": "ok"}
@@ -523,8 +591,12 @@ async def websocket_audio_endpoint(websocket: WebSocket):
     logger.info(f"⚡ [WebSocket] ESP32 Speaker connected from {client_host}")
 
     loop = asyncio.get_running_loop()
-    out_queue: asyncio.Queue = asyncio.Queue()   # items: (bytes, level) or None (= end of turn)
-    gate_until = 0.0                              # mic is muted until this loop-time (echo gate)
+    out_queue: asyncio.Queue = asyncio.Queue()   # items: (bytes, level, rms) or None (= end of turn)
+    gate_until = 0.0                              # speaker playback active until this loop-time
+    active_out_rms = 0.0                          # RMS of the currently playing speaker chunk
+    gemini_generating = False                     # True while Gemini is actively streaming a model_turn
+    barge_in_discarding = False                   # drop stale chunks from interrupted Gemini turn
+    barge_in_discard_deadline = 0.0
     session = None
     registered = False
 
@@ -554,16 +626,27 @@ async def websocket_audio_endpoint(websocket: WebSocket):
                     return
                 scaled = scale_volume(raw, OUTPUT_VOLUME_SCALE)
                 for off in range(0, len(scaled), OUT_CHUNK_BYTES):
+                    chunk = scaled[off:off + OUT_CHUNK_BYTES]
                     rms, _ = calculate_rms(raw[off:off + OUT_CHUNK_BYTES])
-                    out_queue.put_nowait((scaled[off:off + OUT_CHUNK_BYTES], round(min(1.0, rms / 5000.0), 2)))
+                    scaled_rms, _ = calculate_rms(chunk)
+                    out_queue.put_nowait((chunk, round(min(1.0, rms / 5000.0), 2), scaled_rms))
 
-            def flush_playback():
+            async def flush_playback(notify_esp32: bool = False):
+                nonlocal gate_until, active_out_rms
+                gate_until = 0.0
+                active_out_rms = 0.0
                 while not out_queue.empty():
                     out_queue.get_nowait()
                 out_queue.put_nowait(None)
+                if notify_esp32:
+                    try:
+                        await websocket.send_text("STOP_AUDIO")
+                    except Exception:
+                        pass
 
             async def gemini_to_queue_loop():
                 """Gemini -> transcripts / tool calls / playback queue."""
+                nonlocal gemini_generating, barge_in_discarding
                 while True:
                     async for response in session.receive():
                         if response.tool_call and response.tool_call.function_calls:
@@ -574,61 +657,61 @@ async def websocket_audio_endpoint(websocket: WebSocket):
                         if not sc:
                             continue
 
+                        if barge_in_discarding and loop.time() > barge_in_discard_deadline:
+                            barge_in_discarding = False
+
                         if sc.interrupted:
                             logger.info("✋ [WebSocket] Gemini turn interrupted")
-                            flush_playback()
+                            gemini_generating = False
+                            barge_in_discarding = False
+                            await flush_playback(notify_esp32=True)
 
-                        if sc.input_transcription and sc.input_transcription.text:
-                            chunk = sc.input_transcription.text
-                            logger.info(f"🗣️ User: '{chunk}'")
-                            turn_text = transcripts.append("user", chunk)
-                            await vision_coordinator.broadcast_to_cameras({
-                                "type": "transcript", "role": "user",
-                                "text": turn_text.strip(), "time": time.strftime("%H:%M:%S"),
-                            })
-
-                        if sc.output_transcription and sc.output_transcription.text:
+                        if sc.output_transcription and sc.output_transcription.text and not barge_in_discarding:
                             chunk = sc.output_transcription.text
                             if not any(m in chunk for m in NON_SPEECH_MARKERS):
-                                logger.info(f"✨ Gemini: '{chunk}'")
                                 turn_text = transcripts.append("gemini", chunk)
-                                await vision_coordinator.broadcast_to_cameras({
+                                spawn(vision_coordinator.broadcast_to_cameras({
                                     "type": "transcript", "role": "gemini",
                                     "text": turn_text.strip(), "time": time.strftime("%H:%M:%S"),
-                                })
+                                }))
 
-                        if sc.model_turn:
-                            transcripts.close("user")
-                            for part in sc.model_turn.parts:
-                                if part.inline_data and part.inline_data.data:
-                                    enqueue_audio(part.inline_data.data)
+                        if sc.model_turn and sc.model_turn.parts:
+                            gemini_generating = True
+                            if not barge_in_discarding:
+                                for part in sc.model_turn.parts:
+                                    if part.inline_data and part.inline_data.data:
+                                        enqueue_audio(part.inline_data.data)
 
                         if sc.generation_complete or sc.turn_complete:
+                            gemini_generating = False
+                            barge_in_discarding = False
                             transcripts.close("gemini")
                             out_queue.put_nowait(None)
-                    # receive() ends after each turn; yield briefly, then listen again
-                    await asyncio.sleep(0.05)
+                    # receive() ends after each turn; yield immediately to minimize latency
+                    await asyncio.sleep(0)
 
             async def playback_loop():
                 """Queue -> ESP32, paced against a monotonic clock (no cumulative drift)."""
-                nonlocal gate_until
+                nonlocal gate_until, active_out_rms
                 next_t = 0.0
                 last_bcast = 0.0
                 while True:
                     item = await out_queue.get()
                     if item is None:
                         next_t = 0.0
+                        active_out_rms = 0.0
                         if vision_coordinator.active_cameras:
                             spawn(vision_coordinator.broadcast_to_cameras({
                                 "type": "speech_state", "speaking": False, "level": 0.0,
                             }))
                         continue
 
-                    chunk, level = item
+                    chunk, level, chunk_rms = item
                     now = loop.time()
                     if next_t < now:
                         next_t = now
                     await websocket.send_bytes(chunk)
+                    active_out_rms = chunk_rms
                     next_t += len(chunk) / 2 / 16000
                     gate_until = next_t + ECHO_TAIL_SECONDS
 
@@ -643,9 +726,12 @@ async def websocket_audio_endpoint(websocket: WebSocket):
                         await asyncio.sleep(delay)
 
             async def esp32_to_gemini_loop():
-                """ESP32 mic -> simple RMS VAD -> Gemini."""
+                """ESP32 mic -> pre-roll + RMS VAD + adaptive Barge-In -> Gemini."""
+                nonlocal gate_until, barge_in_discarding, barge_in_discard_deadline
                 silence_ms = 0.0
                 speaking_active = False
+                barge_in_streak = 0
+                pre_roll: deque[bytes] = deque(maxlen=3)  # ~96ms pre-speech buffer so word starts aren't clipped
                 while True:
                     msg = await websocket.receive()
                     if msg["type"] == "websocket.disconnect":
@@ -655,15 +741,48 @@ async def websocket_audio_endpoint(websocket: WebSocket):
                     if not pcm or len(pcm) < 64:
                         continue
 
-                    # Echo gate: ignore the mic while the speaker is (or just was) playing.
-                    if loop.time() < gate_until or not out_queue.empty():
-                        speaking_active = False
-                        silence_ms = 0.0
+                    rms, peak = calculate_rms(pcm)
+                    speaker_active = (loop.time() < gate_until) or (not out_queue.empty())
+
+                    if speaker_active and not speaking_active:
+                        # Adaptive barge-in detection: reject speaker's own acoustic echo, trigger on louder human speech
+                        echo_floor = max(BARGE_IN_RMS_THRESHOLD, active_out_rms * BARGE_IN_ECHO_RATIO)
+                        if rms > echo_floor and peak > BARGE_IN_PEAK_THRESHOLD:
+                            barge_in_streak += 1
+                            if barge_in_streak >= BARGE_IN_CONSECUTIVE_FRAMES:
+                                logger.info(
+                                    f"⚡ [Barge-In] User interrupted Gemini "
+                                    f"(rms={rms:.1f}, floor={echo_floor:.1f}, peak={peak})!"
+                                )
+                                barge_in_streak = 0
+                                speaking_active = True
+                                silence_ms = 0.0
+                                if gemini_generating:
+                                    barge_in_discarding = True
+                                    barge_in_discard_deadline = loop.time() + 1.5
+                                await flush_playback(notify_esp32=True)
+                                for pre in pre_roll:
+                                    await session.send_realtime_input(
+                                        audio=types.Blob(data=clean_and_normalize_audio(pre), mime_type="audio/pcm;rate=16000")
+                                    )
+                                pre_roll.clear()
+                                await session.send_realtime_input(
+                                    audio=types.Blob(data=clean_and_normalize_audio(pcm), mime_type="audio/pcm;rate=16000")
+                                )
+                        else:
+                            barge_in_streak = 0
+                            pre_roll.append(pcm)
                         continue
 
-                    rms, peak = calculate_rms(pcm)
+                    barge_in_streak = 0
                     if rms > SILENCE_RMS_THRESHOLD and peak > SPEECH_PEAK_THRESHOLD:
-                        speaking_active = True
+                        if not speaking_active:
+                            speaking_active = True
+                            for pre in pre_roll:
+                                await session.send_realtime_input(
+                                    audio=types.Blob(data=clean_and_normalize_audio(pre), mime_type="audio/pcm;rate=16000")
+                                )
+                            pre_roll.clear()
                         silence_ms = 0.0
                         await session.send_realtime_input(
                             audio=types.Blob(data=clean_and_normalize_audio(pcm), mime_type="audio/pcm;rate=16000")
@@ -671,13 +790,15 @@ async def websocket_audio_endpoint(websocket: WebSocket):
                     elif speaking_active:
                         silence_ms += len(pcm) / PCM_BYTES_PER_MS
                         await session.send_realtime_input(
-                            audio=types.Blob(data=pcm, mime_type="audio/pcm;rate=16000")
+                            audio=types.Blob(data=clean_and_normalize_audio(pcm), mime_type="audio/pcm;rate=16000")
                         )
                         if silence_ms >= END_OF_SPEECH_MS:
                             logger.info("⚡ [WebSocket] User finished speaking -> Triggering Gemini response!")
                             await session.send_realtime_input(audio_stream_end=True)
                             speaking_active = False
                             silence_ms = 0.0
+                    else:
+                        pre_roll.append(pcm)
 
             tasks = [
                 asyncio.create_task(gemini_to_queue_loop(), name="gemini_to_queue"),
@@ -794,9 +915,8 @@ async def websocket_camera_endpoint(websocket: WebSocket):
 # HTTP POST endpoint (legacy firmware)
 # ==============================================================================
 
-async def call_gemini_live_http(pcm_16k_mono: bytes) -> tuple[bytes, str, str]:
-    """Send one utterance, collect the full reply. Returns (pcm16k, model_text, user_text)."""
-    user_parts: list[str] = []
+async def call_gemini_live_http(pcm_16k_mono: bytes) -> tuple[bytes, str]:
+    """Send one utterance, collect the full reply. Returns (pcm16k, model_text)."""
     model_parts: list[str] = []
     audio_parts: list[bytes] = []
 
@@ -812,11 +932,9 @@ async def call_gemini_live_http(pcm_16k_mono: bytes) -> tuple[bytes, str, str]:
                 sc = resp.server_content
                 if not sc:
                     continue
-                if sc.input_transcription and sc.input_transcription.text:
-                    user_parts.append(sc.input_transcription.text)
                 if sc.output_transcription and sc.output_transcription.text:
                     model_parts.append(sc.output_transcription.text)
-                if sc.model_turn:
+                if sc.model_turn and sc.model_turn.parts:
                     for part in sc.model_turn.parts:
                         if part.inline_data and part.inline_data.data:
                             audio_parts.append(part.inline_data.data)
@@ -828,10 +946,9 @@ async def call_gemini_live_http(pcm_16k_mono: bytes) -> tuple[bytes, str, str]:
         except asyncio.TimeoutError:
             logger.warning("[HTTP] Gemini Live timed out; returning what was collected")
 
-    user_text = "".join(user_parts).strip()
     model_text = "".join(model_parts).strip()
     pcm_out = resample_24k_to_16k(b"".join(audio_parts))
-    return scale_volume(pcm_out, OUTPUT_VOLUME_SCALE), model_text, user_text
+    return scale_volume(pcm_out, OUTPUT_VOLUME_SCALE), model_text
 
 
 def _header_text(text: str) -> str:
@@ -861,14 +978,11 @@ async def chat_audio(request: Request):
 
     pcm_clean = clean_and_normalize_audio(pcm_raw)
     try:
-        pcm_out, model_text, user_text = await call_gemini_live_http(pcm_clean)
+        pcm_out, model_text = await call_gemini_live_http(pcm_clean)
     except Exception as e:
         logger.error(f"HTTP Live error: {e}", exc_info=True)
-        pcm_out, model_text, user_text = b"", "", ""
+        pcm_out, model_text = b"", ""
 
-    if user_text:
-        transcripts.append("user", user_text)
-        transcripts.close("user")
     if model_text:
         transcripts.append("gemini", model_text)
         transcripts.close("gemini")
@@ -880,7 +994,6 @@ async def chat_audio(request: Request):
             "X-Gemini-Model": LIVE_MODEL,
             "X-Gemini-Voice": VOICE_NAME,
             "X-Text-Encoding": "url",
-            "X-User-Text": _header_text(user_text),
             "X-Gemini-Text": _header_text(model_text),
         },
     )

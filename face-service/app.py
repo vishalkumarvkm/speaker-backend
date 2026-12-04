@@ -27,7 +27,7 @@ def _get_face_app() -> FaceAnalysis:
     global _face_app
     if _face_app is None:
         fa = FaceAnalysis(name=MODEL_NAME, providers=["CPUExecutionProvider"])
-        fa.prepare(ctx_id=-1, det_size=(640, 640))
+        fa.prepare(ctx_id=-1, det_size=(320, 320))
         _face_app = fa
     return _face_app
 
