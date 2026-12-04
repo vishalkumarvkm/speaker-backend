@@ -112,6 +112,10 @@ def build_live_config() -> types.LiveConnectConfig:
             )
         ),
         output_audio_transcription=types.AudioTranscriptionConfig(),
+        context_window_compression=types.ContextWindowCompressionConfig(
+            trigger_tokens=16000,
+            sliding_window=types.SlidingWindow(target_tokens=8000),
+        ),
         tools=[ASSISTANT_TOOLS],
         system_instruction=types.Content(parts=[types.Part(text=ASSISTANT_SYSTEM_PROMPT)]),
     )

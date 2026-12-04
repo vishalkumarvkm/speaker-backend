@@ -18,7 +18,7 @@ FACE_BACKOFF_SECONDS = float(os.getenv("FACE_BACKOFF_SECONDS", "5"))   # pause a
 FACE_RECOGNIZE_TIMEOUT = float(os.getenv("FACE_RECOGNIZE_TIMEOUT", "3"))
 FACE_ADMIN_TIMEOUT = float(os.getenv("FACE_ADMIN_TIMEOUT", "10"))      # enroll / forget can be slower
 ENROLL_MAX_FRAME_AGE = float(os.getenv("ENROLL_MAX_FRAME_AGE", "5"))   # don't enroll from a stale frame
-VIDEO_MIN_INTERVAL = float(os.getenv("VIDEO_MIN_INTERVAL", "0"))       # 0 = forward every frame to Gemini
+VIDEO_MIN_INTERVAL = float(os.getenv("VIDEO_MIN_INTERVAL", "1.0"))     # cap video frames sent to Gemini to 1 FPS
 EMPTY_FRAMES_BEFORE_CLEAR = 4
 STABLE_FRAMES_BEFORE_NOTIFY = 2
 
