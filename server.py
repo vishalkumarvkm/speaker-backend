@@ -66,11 +66,11 @@ BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 LIVE_MODEL = os.getenv("GEMINI_LIVE_MODEL", "gemini-3.8-live")
 VOICE_NAME = os.getenv("GEMINI_VOICE", "Aoede")  # Aoede, Charon, Fenrir, Kore, Puck
 OUTPUT_VOLUME_SCALE = float(os.getenv("OUTPUT_VOLUME_SCALE", "0.3"))
-SILENCE_RMS_THRESHOLD = float(os.getenv("SILENCE_RMS_THRESHOLD", "10.0"))
-SPEECH_PEAK_THRESHOLD = int(os.getenv("SPEECH_PEAK_THRESHOLD", "40"))
+SILENCE_RMS_THRESHOLD = float(os.getenv("SILENCE_RMS_THRESHOLD", "25.0"))
+SPEECH_PEAK_THRESHOLD = int(os.getenv("SPEECH_PEAK_THRESHOLD", "80"))
 END_OF_SPEECH_MS = int(os.getenv("END_OF_SPEECH_MS", "280"))
 LIVE_TIMEOUT_SECONDS = float(os.getenv("LIVE_TIMEOUT_SECONDS", "10.0"))
-ECHO_TAIL_SECONDS = float(os.getenv("ECHO_TAIL_SECONDS", "0.35"))
+ECHO_TAIL_SECONDS = float(os.getenv("ECHO_TAIL_SECONDS", "0.10"))
 PLAYBACK_LEAD_SECONDS = float(os.getenv("PLAYBACK_LEAD_SECONDS", "0.02"))
 MAX_UPLOAD_BYTES = int(os.getenv("MAX_UPLOAD_BYTES", str(2 * 1024 * 1024)))
 MAX_FRAME_BYTES = int(os.getenv("MAX_FRAME_BYTES", str(3 * 1024 * 1024)))
@@ -113,8 +113,8 @@ def build_live_config() -> types.LiveConnectConfig:
         ),
         output_audio_transcription=types.AudioTranscriptionConfig(),
         context_window_compression=types.ContextWindowCompressionConfig(
-            trigger_tokens=16000,
-            sliding_window=types.SlidingWindow(target_tokens=8000),
+            trigger_tokens=10000,
+            sliding_window=types.SlidingWindow(target_tokens=5000),
         ),
         tools=[ASSISTANT_TOOLS],
         system_instruction=types.Content(parts=[types.Part(text=ASSISTANT_SYSTEM_PROMPT)]),
@@ -549,9 +549,10 @@ async def websocket_audio_endpoint(websocket: WebSocket):
                         await asyncio.sleep(delay)
 
             async def esp32_to_gemini_loop():
-                """ESP32 mic -> pre-roll + RMS VAD -> Gemini."""
+                """ESP32 mic -> adaptive noise-floor VAD + pre-roll -> Gemini."""
                 silence_ms = 0.0
                 speaking_active = False
+                noise_floor = SILENCE_RMS_THRESHOLD
                 pre_roll: deque[bytes] = deque(maxlen=3)  # ~96ms pre-speech buffer so word starts aren't clipped
                 while True:
                     msg = await websocket.receive()
@@ -570,7 +571,9 @@ async def websocket_audio_endpoint(websocket: WebSocket):
                         continue
 
                     rms, peak = calculate_rms(pcm)
-                    if rms > SILENCE_RMS_THRESHOLD and peak > SPEECH_PEAK_THRESHOLD:
+                    vad_rms_thresh = max(SILENCE_RMS_THRESHOLD, noise_floor * 2.2)
+
+                    if rms > vad_rms_thresh and peak > SPEECH_PEAK_THRESHOLD:
                         if not speaking_active:
                             speaking_active = True
                             for pre in pre_roll:
@@ -593,6 +596,8 @@ async def websocket_audio_endpoint(websocket: WebSocket):
                             speaking_active = False
                             silence_ms = 0.0
                     else:
+                        # Smoothly track ambient room noise floor while idle
+                        noise_floor = 0.92 * noise_floor + 0.08 * min(rms, 120.0)
                         pre_roll.append(pcm)
 
             tasks = [
