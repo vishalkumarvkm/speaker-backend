@@ -41,6 +41,9 @@ from fastapi import (
     WebSocketDisconnect,
 )
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import FileResponse
+from fastapi.staticfiles import StaticFiles
+from pydantic import BaseModel
 from google import genai
 from google.genai import types
 
@@ -62,6 +65,7 @@ logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(me
 logger = logging.getLogger("gemini-backend")
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
+STATIC_DIR = os.path.join(BASE_DIR, "static")
 
 LIVE_MODEL = os.getenv("GEMINI_LIVE_MODEL", "gemini-3.8-live")
 VOICE_NAME = os.getenv("GEMINI_VOICE", "Aoede")  # Aoede, Charon, Fenrir, Kore, Puck
@@ -85,6 +89,46 @@ NON_SPEECH_MARKERS = ("<no", "speech>", "{pause}")
 active_speakers: set[str] = set()
 _background_tasks: set[asyncio.Task] = set()
 _client: genai.Client | None = None
+_persona_restart_events: set[asyncio.Event] = set()
+
+VALID_GEMINI_VOICES = {"Aoede", "Charon", "Fenrir", "Kore", "Puck", "Leda", "Orus", "Zephyr"}
+
+active_persona: dict = {
+    "id": "pravakta-vision-ai",
+    "name": "Pravakta Vision AI",
+    "role": "Vision & Hardware",
+    "agentRole": "Multimodal Smart Speaker & Vision Agent",
+    "voice": VOICE_NAME,
+    "greeting": "",
+    "system_instruction": ASSISTANT_SYSTEM_PROMPT,
+}
+
+
+def _resolve_gemini_voice(voice: str | None) -> str:
+    if voice and voice in VALID_GEMINI_VOICES:
+        return voice
+    return VOICE_NAME
+
+
+def _build_persona_instruction(payload: dict) -> str:
+    pid = str(payload.get("id") or "").strip()
+    if pid in ("pravakta-vision-ai", "Pravakta", ""):
+        return ASSISTANT_SYSTEM_PROMPT
+    name = str(payload.get("name") or "Pravakta Agent").strip()
+    agent_role = str(payload.get("agentRole") or payload.get("role") or "AI Assistant").strip()
+    lang = str(payload.get("language") or "Hindi / English").strip()
+    desc = str(payload.get("description") or "").strip()
+    custom_sys = str(payload.get("systemInstruction") or "").strip()
+    body = custom_sys or f"You are {name}, {agent_role}. {desc}".strip()
+    return (
+        f"ACTIVE PERSONA: {name} ({agent_role}).\n"
+        f"PRIMARY LANGUAGES: {lang}.\n\n"
+        f"{body}\n\n"
+        "HARDWARE SPEAKER & VISION GUIDELINES:\n"
+        "- You are speaking live through the Pravakta Smart Speaker. Keep spoken replies natural, warm, and concise (1-3 sentences per turn unless details are requested).\n"
+        "- If a live camera feed is active, incorporate what you see naturally.\n"
+        "- Use remember_person, forget_person, or capture_lead_and_send_email tools when appropriate."
+    )
 
 
 def api_key_configured() -> bool:
@@ -104,11 +148,13 @@ def get_client() -> genai.Client:
 
 
 def build_live_config() -> types.LiveConnectConfig:
+    voice_name = _resolve_gemini_voice(active_persona.get("voice"))
+    sys_prompt = active_persona.get("system_instruction") or ASSISTANT_SYSTEM_PROMPT
     return types.LiveConnectConfig(
         response_modalities=[types.Modality.AUDIO],
         speech_config=types.SpeechConfig(
             voice_config=types.VoiceConfig(
-                prebuilt_voice_config=types.PrebuiltVoiceConfig(voice_name=VOICE_NAME)
+                prebuilt_voice_config=types.PrebuiltVoiceConfig(voice_name=voice_name)
             )
         ),
         output_audio_transcription=types.AudioTranscriptionConfig(),
@@ -117,7 +163,7 @@ def build_live_config() -> types.LiveConnectConfig:
             sliding_window=types.SlidingWindow(target_tokens=5000),
         ),
         tools=[ASSISTANT_TOOLS],
-        system_instruction=types.Content(parts=[types.Part(text=ASSISTANT_SYSTEM_PROMPT)]),
+        system_instruction=types.Content(parts=[types.Part(text=sys_prompt)]),
     )
 
 
@@ -159,11 +205,35 @@ class TranscriptLog:
     def close(self, role: str):
         self._open.pop(role, None)
 
+    def clear(self):
+        self._items.clear()
+        self._open.clear()
+
     def snapshot(self) -> list[dict]:
         return [dict(i) for i in self._items]
 
 
 transcripts = TranscriptLog()
+
+AGENTS_JSON_PATH = os.path.join(STATIC_DIR, "agents.json")
+
+
+def _load_agent_catalog() -> tuple[list[dict], dict[str, dict]]:
+    if not os.path.isfile(AGENTS_JSON_PATH):
+        return [], {}
+    try:
+        with open(AGENTS_JSON_PATH, "r", encoding="utf-8") as f:
+            items = json.load(f)
+        if isinstance(items, list):
+            by_id = {str(a["id"]): a for a in items if isinstance(a, dict) and a.get("id")}
+            logger.info(f"📚 [Catalog] Loaded {len(by_id)} personas from {AGENTS_JSON_PATH}")
+            return items, by_id
+    except Exception as e:
+        logger.error(f"Failed to load agent catalog: {e}")
+    return [], {}
+
+
+AGENT_CATALOG_LIST, AGENT_CATALOG = _load_agent_catalog()
 
 # ==============================================================================
 # Audio helpers (pure Python, 16-bit little-endian PCM)
@@ -308,6 +378,9 @@ app.add_middleware(
 
 @app.get("/")
 def read_root():
+    index_path = os.path.join(STATIC_DIR, "index.html")
+    if os.path.isfile(index_path):
+        return FileResponse(index_path)
     return {
         "service": "Pravakta Hardware Backend",
         "status": "online",
@@ -327,17 +400,110 @@ def get_status():
         "status": "online",
         "service": "ESP32 Gemini Live Real-Time Voicebot",
         "model": LIVE_MODEL,
-        "voice": VOICE_NAME,
+        "voice": _resolve_gemini_voice(active_persona.get("voice")),
         "volume_scale": OUTPUT_VOLUME_SCALE,
         "connected_speakers": len(active_speakers),
         "connected_cameras": len(vision_coordinator.active_cameras),
         "vision_enabled": vision_coordinator.vision_enabled,
         "agent_mode": "vision" if vision_coordinator.vision_enabled else "voice",
         "frames_received": vision_coordinator.frame_count,
+        "active_agent": {
+            "id": active_persona["id"],
+            "name": active_persona["name"],
+            "role": active_persona["role"],
+            "agentRole": active_persona["agentRole"],
+            "voice": _resolve_gemini_voice(active_persona.get("voice")),
+        },
         "websocket_endpoint": "/ws/audio",
         "camera_endpoint": "/ws/camera",
         "http_endpoint": "/api/chat-audio",
     }
+
+
+class AgentSwitchRequest(BaseModel):
+    id: str
+    name: str = ""
+    role: str = ""
+    agentRole: str = ""
+    voice: str = ""
+    language: str = ""
+    description: str = ""
+    greeting: str = ""
+    systemInstruction: str = ""
+
+
+class ConfigUpdateRequest(BaseModel):
+    volume: int | None = None
+
+
+@app.get("/api/agents")
+def list_agents():
+    return {"agents": AGENT_CATALOG_LIST, "count": len(AGENT_CATALOG_LIST)}
+
+
+@app.post("/api/agent")
+async def switch_agent(req: AgentSwitchRequest):
+    stored = AGENT_CATALOG.get(req.id, {})
+    payload = {
+        "id": req.id,
+        "name": req.name or stored.get("name") or req.id,
+        "role": req.role or stored.get("role") or "AI Agent",
+        "agentRole": req.agentRole or stored.get("agentRole") or req.role or stored.get("role") or "AI Assistant",
+        "voice": req.voice or stored.get("voice") or VOICE_NAME,
+        "language": req.language or stored.get("language") or "Hindi / English",
+        "description": req.description or stored.get("description") or "",
+        "greeting": (req.greeting or stored.get("greeting") or "").strip(),
+        "systemInstruction": req.systemInstruction or stored.get("systemInstruction") or "",
+    }
+    voice = _resolve_gemini_voice(payload["voice"])
+
+    old_name = active_persona.get("name", "")
+    # Delete old persona state & wipe old transcripts before loading the new persona
+    active_persona.clear()
+    active_persona.update({
+        "id": payload["id"],
+        "name": payload["name"],
+        "role": payload["role"],
+        "agentRole": payload["agentRole"],
+        "voice": voice,
+        "greeting": payload["greeting"],
+        "system_instruction": _build_persona_instruction(payload),
+    })
+    transcripts.clear()
+
+    logger.info(
+        f"🧹 [Persona] Deleted '{old_name}' & loaded '{active_persona['name']}' "
+        f"(id={payload['id']}, voice={voice}) | active_speakers={len(active_speakers)}"
+    )
+    for ev in list(_persona_restart_events):
+        ev.set()
+    agent_summary = {
+        "id": active_persona["id"],
+        "name": active_persona["name"],
+        "role": active_persona["role"],
+        "agentRole": active_persona["agentRole"],
+        "voice": voice,
+    }
+    await vision_coordinator.broadcast_to_cameras({
+        "type": "agent_changed",
+        "active_agent": agent_summary,
+    })
+    return {
+        "status": "loaded",
+        "previous_agent_deleted": old_name,
+        "active_agent": agent_summary,
+        "speaker_connected": len(active_speakers) > 0,
+    }
+
+
+@app.post("/api/config")
+def update_config(req: ConfigUpdateRequest):
+    global OUTPUT_VOLUME_SCALE
+    if req.volume is not None:
+        clamped = max(5, min(100, int(req.volume)))
+        OUTPUT_VOLUME_SCALE = round(clamped / 100.0, 2)
+        logger.info(f"🔊 [Config] Speaker volume set to {clamped}% (scale={OUTPUT_VOLUME_SCALE})")
+    return {"status": "ok", "volume_scale": OUTPUT_VOLUME_SCALE}
 
 
 @app.get("/api/transcripts")
@@ -441,189 +607,215 @@ async def websocket_audio_endpoint(websocket: WebSocket):
     gate_until = 0.0                              # speaker playback active until this loop-time
     session = None
     registered = False
+    restart_event = asyncio.Event()
+    _persona_restart_events.add(restart_event)
 
     try:
-        async with get_client().aio.live.connect(model=LIVE_MODEL, config=build_live_config()) as session:
-            logger.info("✨ [WebSocket] Connected to Gemini Live API session.")
-            vision_coordinator.register_session(session)
-            registered = True
-            await vision_coordinator.broadcast_to_cameras({
-                "type": "speaker_status", "speaker_connected": True, "speaker_ip": client_host,
-            })
+        while True:
+            restart_event.clear()
+            registered = False
+            async with get_client().aio.live.connect(model=LIVE_MODEL, config=build_live_config()) as session:
+                logger.info(
+                    f"✨ [WebSocket] Connected to Gemini Live API session | Persona: '{active_persona['name']}' "
+                    f"(voice={_resolve_gemini_voice(active_persona.get('voice'))})"
+                )
+                vision_coordinator.register_session(session)
+                registered = True
+                await vision_coordinator.broadcast_to_cameras({
+                    "type": "speaker_status", "speaker_connected": True, "speaker_ip": client_host,
+                })
 
-            greeting = OPENING_VISION_GREETING if vision_coordinator.vision_enabled else OPENING_VOICE_GREETING
-            await session.send_client_content(
-                turns=types.Content(
-                    role="user",
-                    parts=[types.Part(
-                        text=f"[SYSTEM: Session started. Greet the user warmly right now using this exact vibe: \"{greeting}\"]"
-                    )],
-                ),
-                turn_complete=True,
-            )
+                custom_greeting = active_persona.get("greeting") or ""
+                greeting = custom_greeting or (
+                    OPENING_VISION_GREETING if vision_coordinator.vision_enabled else OPENING_VOICE_GREETING
+                )
+                await session.send_client_content(
+                    turns=types.Content(
+                        role="user",
+                        parts=[types.Part(
+                            text=f"[SYSTEM: Session started as {active_persona['name']}. Greet the user warmly right now using this exact vibe: \"{greeting}\"]"
+                        )],
+                    ),
+                    turn_complete=True,
+                )
 
-            def enqueue_audio(pcm_24k: bytes):
-                raw = resample_24k_to_16k(pcm_24k)
-                if not raw:
-                    return
-                scaled = scale_volume(raw, OUTPUT_VOLUME_SCALE)
-                for off in range(0, len(scaled), OUT_CHUNK_BYTES):
-                    chunk = scaled[off:off + OUT_CHUNK_BYTES]
-                    rms, _ = calculate_rms(raw[off:off + OUT_CHUNK_BYTES])
-                    out_queue.put_nowait((chunk, round(min(1.0, rms / 5000.0), 2)))
-
-            def flush_playback():
-                nonlocal gate_until
-                gate_until = 0.0
-                while not out_queue.empty():
-                    out_queue.get_nowait()
-                out_queue.put_nowait(None)
-
-            async def gemini_to_queue_loop():
-                """Gemini -> transcripts / tool calls / playback queue."""
-                while True:
-                    async for response in session.receive():
-                        if response.tool_call and response.tool_call.function_calls:
-                            spawn(handle_tool_calls(session, response.tool_call))
-                            continue
-
-                        sc = response.server_content
-                        if not sc:
-                            continue
-
-                        if sc.interrupted:
-                            logger.info("✋ [WebSocket] Gemini turn interrupted")
-                            flush_playback()
-
-                        if sc.output_transcription and sc.output_transcription.text:
-                            chunk = sc.output_transcription.text
-                            if not any(m in chunk for m in NON_SPEECH_MARKERS):
-                                turn_text = transcripts.append("gemini", chunk)
-                                spawn(vision_coordinator.broadcast_to_cameras({
-                                    "type": "transcript", "role": "gemini",
-                                    "text": turn_text.strip(), "time": time.strftime("%H:%M:%S"),
-                                }))
-
-                        if sc.model_turn and sc.model_turn.parts:
-                            for part in sc.model_turn.parts:
-                                if part.inline_data and part.inline_data.data:
-                                    enqueue_audio(part.inline_data.data)
-
-                        if sc.generation_complete or sc.turn_complete:
-                            transcripts.close("gemini")
-                            out_queue.put_nowait(None)
-                    # receive() ends after each turn; yield immediately to minimize latency
-                    await asyncio.sleep(0)
-
-            async def playback_loop():
-                """Queue -> ESP32, paced against a monotonic clock (no cumulative drift)."""
-                nonlocal gate_until
-                next_t = 0.0
-                last_bcast = 0.0
-                while True:
-                    item = await out_queue.get()
-                    if item is None:
-                        next_t = 0.0
-                        if vision_coordinator.active_cameras:
-                            spawn(vision_coordinator.broadcast_to_cameras({
-                                "type": "speech_state", "speaking": False, "level": 0.0,
-                            }))
-                        continue
-
-                    chunk, level = item
-                    now = loop.time()
-                    if next_t < now:
-                        next_t = now
-                    await websocket.send_bytes(chunk)
-                    next_t += len(chunk) / 2 / 16000
-                    gate_until = next_t + ECHO_TAIL_SECONDS
-
-                    if now - last_bcast >= 0.10 and vision_coordinator.active_cameras:
-                        last_bcast = now
-                        spawn(vision_coordinator.broadcast_to_cameras({
-                            "type": "speech_state", "speaking": True, "level": level,
-                        }))
-
-                    delay = next_t - loop.time() - PLAYBACK_LEAD_SECONDS
-                    if delay > 0:
-                        await asyncio.sleep(delay)
-
-            async def esp32_to_gemini_loop():
-                """ESP32 mic -> adaptive noise-floor VAD + pre-roll -> Gemini."""
-                silence_ms = 0.0
-                speaking_active = False
-                noise_floor = SILENCE_RMS_THRESHOLD
-                pre_roll: deque[bytes] = deque(maxlen=3)  # ~96ms pre-speech buffer so word starts aren't clipped
-                while True:
-                    msg = await websocket.receive()
-                    if msg["type"] == "websocket.disconnect":
-                        logger.info("🔌 [WebSocket] ESP32 disconnected.")
+                def enqueue_audio(pcm_24k: bytes):
+                    raw = resample_24k_to_16k(pcm_24k)
+                    if not raw:
                         return
-                    pcm = msg.get("bytes")
-                    if not pcm or len(pcm) < 64:
-                        continue
+                    scaled = scale_volume(raw, OUTPUT_VOLUME_SCALE)
+                    for off in range(0, len(scaled), OUT_CHUNK_BYTES):
+                        chunk = scaled[off:off + OUT_CHUNK_BYTES]
+                        rms, _ = calculate_rms(raw[off:off + OUT_CHUNK_BYTES])
+                        out_queue.put_nowait((chunk, round(min(1.0, rms / 5000.0), 2)))
 
-                    # Echo gate: ignore the mic while the speaker is (or just was) playing.
-                    if loop.time() < gate_until or not out_queue.empty():
-                        speaking_active = False
-                        silence_ms = 0.0
-                        pre_roll.append(pcm)
-                        continue
+                def flush_playback():
+                    nonlocal gate_until
+                    gate_until = 0.0
+                    while not out_queue.empty():
+                        out_queue.get_nowait()
+                    out_queue.put_nowait(None)
 
-                    rms, peak = calculate_rms(pcm)
-                    vad_rms_thresh = max(SILENCE_RMS_THRESHOLD, noise_floor * 2.2)
+                async def gemini_to_queue_loop():
+                    """Gemini -> transcripts / tool calls / playback queue."""
+                    while True:
+                        async for response in session.receive():
+                            if response.tool_call and response.tool_call.function_calls:
+                                spawn(handle_tool_calls(session, response.tool_call))
+                                continue
 
-                    if rms > vad_rms_thresh and peak > SPEECH_PEAK_THRESHOLD:
-                        if not speaking_active:
-                            speaking_active = True
-                            for pre in pre_roll:
-                                await session.send_realtime_input(
-                                    audio=types.Blob(data=clean_and_normalize_audio(pre), mime_type="audio/pcm;rate=16000")
-                                )
-                            pre_roll.clear()
-                        silence_ms = 0.0
-                        await session.send_realtime_input(
-                            audio=types.Blob(data=clean_and_normalize_audio(pcm), mime_type="audio/pcm;rate=16000")
-                        )
-                    elif speaking_active:
-                        silence_ms += len(pcm) / PCM_BYTES_PER_MS
-                        await session.send_realtime_input(
-                            audio=types.Blob(data=clean_and_normalize_audio(pcm), mime_type="audio/pcm;rate=16000")
-                        )
-                        if silence_ms >= END_OF_SPEECH_MS:
-                            logger.info("⚡ [WebSocket] User finished speaking -> Triggering Gemini response!")
-                            await session.send_realtime_input(audio_stream_end=True)
+                            sc = response.server_content
+                            if not sc:
+                                continue
+
+                            if sc.interrupted:
+                                logger.info("✋ [WebSocket] Gemini turn interrupted")
+                                flush_playback()
+
+                            if sc.output_transcription and sc.output_transcription.text:
+                                chunk = sc.output_transcription.text
+                                if not any(m in chunk for m in NON_SPEECH_MARKERS):
+                                    turn_text = transcripts.append("gemini", chunk)
+                                    spawn(vision_coordinator.broadcast_to_cameras({
+                                        "type": "transcript", "role": "gemini",
+                                        "text": turn_text.strip(), "time": time.strftime("%H:%M:%S"),
+                                    }))
+
+                            if sc.model_turn and sc.model_turn.parts:
+                                for part in sc.model_turn.parts:
+                                    if part.inline_data and part.inline_data.data:
+                                        enqueue_audio(part.inline_data.data)
+
+                            if sc.generation_complete or sc.turn_complete:
+                                transcripts.close("gemini")
+                                out_queue.put_nowait(None)
+                        # receive() ends after each turn; yield immediately to minimize latency
+                        await asyncio.sleep(0)
+
+                async def playback_loop():
+                    """Queue -> ESP32, paced against a monotonic clock (no cumulative drift)."""
+                    nonlocal gate_until
+                    next_t = 0.0
+                    last_bcast = 0.0
+                    while True:
+                        item = await out_queue.get()
+                        if item is None:
+                            next_t = 0.0
+                            if vision_coordinator.active_cameras:
+                                spawn(vision_coordinator.broadcast_to_cameras({
+                                    "type": "speech_state", "speaking": False, "level": 0.0,
+                                }))
+                            continue
+
+                        chunk, level = item
+                        now = loop.time()
+                        if next_t < now:
+                            next_t = now
+                        await websocket.send_bytes(chunk)
+                        next_t += len(chunk) / 2 / 16000
+                        gate_until = next_t + ECHO_TAIL_SECONDS
+
+                        if now - last_bcast >= 0.10 and vision_coordinator.active_cameras:
+                            last_bcast = now
+                            spawn(vision_coordinator.broadcast_to_cameras({
+                                "type": "speech_state", "speaking": True, "level": level,
+                            }))
+
+                        delay = next_t - loop.time() - PLAYBACK_LEAD_SECONDS
+                        if delay > 0:
+                            await asyncio.sleep(delay)
+
+                async def esp32_to_gemini_loop():
+                    """ESP32 mic -> adaptive noise-floor VAD + pre-roll -> Gemini."""
+                    silence_ms = 0.0
+                    speaking_active = False
+                    noise_floor = SILENCE_RMS_THRESHOLD
+                    pre_roll: deque[bytes] = deque(maxlen=3)  # ~96ms pre-speech buffer so word starts aren't clipped
+                    while True:
+                        msg = await websocket.receive()
+                        if msg["type"] == "websocket.disconnect":
+                            logger.info("🔌 [WebSocket] ESP32 disconnected.")
+                            return
+                        pcm = msg.get("bytes")
+                        if not pcm or len(pcm) < 64:
+                            continue
+
+                        # Echo gate: ignore the mic while the speaker is (or just was) playing.
+                        if loop.time() < gate_until or not out_queue.empty():
                             speaking_active = False
                             silence_ms = 0.0
-                    else:
-                        # Smoothly track ambient room noise floor while idle
-                        noise_floor = 0.92 * noise_floor + 0.08 * min(rms, 120.0)
-                        pre_roll.append(pcm)
+                            pre_roll.append(pcm)
+                            continue
 
-            tasks = [
-                asyncio.create_task(gemini_to_queue_loop(), name="gemini_to_queue"),
-                asyncio.create_task(playback_loop(), name="playback"),
-                asyncio.create_task(esp32_to_gemini_loop(), name="esp32_to_gemini"),
-            ]
-            try:
-                done, pending = await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
-                for t in done:
-                    if t.cancelled():
-                        continue
-                    if t.exception():
-                        logger.error(f"❌ [WebSocket] Task '{t.get_name()}' failed: {t.exception()!r}")
-                    else:
-                        logger.info(f"ℹ️ [WebSocket] Task '{t.get_name()}' completed.")
-            finally:
-                for t in tasks:
-                    t.cancel()
-                await asyncio.gather(*tasks, return_exceptions=True)
+                        rms, peak = calculate_rms(pcm)
+                        vad_rms_thresh = max(SILENCE_RMS_THRESHOLD, noise_floor * 2.2)
+
+                        if rms > vad_rms_thresh and peak > SPEECH_PEAK_THRESHOLD:
+                            if not speaking_active:
+                                speaking_active = True
+                                for pre in pre_roll:
+                                    await session.send_realtime_input(
+                                        audio=types.Blob(data=clean_and_normalize_audio(pre), mime_type="audio/pcm;rate=16000")
+                                    )
+                                pre_roll.clear()
+                            silence_ms = 0.0
+                            await session.send_realtime_input(
+                                audio=types.Blob(data=clean_and_normalize_audio(pcm), mime_type="audio/pcm;rate=16000")
+                            )
+                        elif speaking_active:
+                            silence_ms += len(pcm) / PCM_BYTES_PER_MS
+                            await session.send_realtime_input(
+                                audio=types.Blob(data=clean_and_normalize_audio(pcm), mime_type="audio/pcm;rate=16000")
+                            )
+                            if silence_ms >= END_OF_SPEECH_MS:
+                                logger.info("⚡ [WebSocket] User finished speaking -> Triggering Gemini response!")
+                                await session.send_realtime_input(audio_stream_end=True)
+                                speaking_active = False
+                                silence_ms = 0.0
+                        else:
+                            # Smoothly track ambient room noise floor while idle
+                            noise_floor = 0.92 * noise_floor + 0.08 * min(rms, 120.0)
+                            pre_roll.append(pcm)
+
+                tasks = [
+                    asyncio.create_task(gemini_to_queue_loop(), name="gemini_to_queue"),
+                    asyncio.create_task(playback_loop(), name="playback"),
+                    asyncio.create_task(esp32_to_gemini_loop(), name="esp32_to_gemini"),
+                    asyncio.create_task(restart_event.wait(), name="persona_restart"),
+                ]
+                try:
+                    done, pending = await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
+                    for t in done:
+                        if t.cancelled():
+                            continue
+                        if t.exception():
+                            logger.error(f"❌ [WebSocket] Task '{t.get_name()}' failed: {t.exception()!r}")
+                        else:
+                            logger.info(f"ℹ️ [WebSocket] Task '{t.get_name()}' completed.")
+                finally:
+                    for t in tasks:
+                        t.cancel()
+                    await asyncio.gather(*tasks, return_exceptions=True)
+
+            if restart_event.is_set():
+                if registered:
+                    vision_coordinator.unregister_session(session)
+                    registered = False
+                flush_playback()
+                try:
+                    await websocket.send_text('{"type":"flush"}')
+                except Exception:
+                    pass
+                logger.info(f"🔄 [Persona] Hot-swapping speaker session to '{active_persona['name']}'...")
+                continue
+            break
 
     except WebSocketDisconnect:
         logger.info("🔌 [WebSocket] ESP32 disconnected.")
     except Exception as e:
         logger.error(f"❌ [WebSocket] Session error: {e}", exc_info=True)
     finally:
+        _persona_restart_events.discard(restart_event)
         if registered:
             vision_coordinator.unregister_session(session)
         await vision_coordinator.broadcast_to_cameras({"type": "speaker_status", "speaker_connected": False})
@@ -797,6 +989,10 @@ async def chat_audio(request: Request):
             "X-Gemini-Text": _header_text(model_text),
         },
     )
+
+
+if os.path.isdir(STATIC_DIR):
+    app.mount("/", StaticFiles(directory=STATIC_DIR, html=True), name="static")
 
 
 if __name__ == "__main__":

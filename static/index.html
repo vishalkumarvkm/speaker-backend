@@ -1,0 +1,715 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Pravakta · Smart Speaker &amp; Agent Library</title>
+  <link rel="icon" href="/favicon.ico" />
+  <style>
+    :root {
+      --blue: #0071e3;
+      --ink: #1d1d1f;
+      --muted: #6e6e73;
+      --bg: #f5f5f7;
+      --white: #ffffff;
+      --green: #30d158;
+      --red: #ff453a;
+      --amber: #ff9f0a;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      font-family: -apple-system, BlinkMacSystemFont, "SF Pro Display", "SF Pro Text", "Inter", system-ui, sans-serif;
+      background: var(--bg);
+      color: var(--ink);
+      -webkit-font-smoothing: antialiased;
+    }
+    header {
+      position: sticky;
+      top: 0;
+      z-index: 40;
+      height: 56px;
+      background: rgba(255, 255, 255, 0.88);
+      backdrop-filter: saturate(180%) blur(20px);
+      border-bottom: 1px solid rgba(0, 0, 0, 0.08);
+    }
+    .nav-inner {
+      max-width: 1080px;
+      height: 100%;
+      margin: 0 auto;
+      padding: 0 20px;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+    }
+    .brand-row {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      min-width: 0;
+    }
+    .brand {
+      font-size: 16px;
+      font-weight: 700;
+      letter-spacing: -0.02em;
+    }
+    .pill {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      padding: 5px 12px;
+      border-radius: 999px;
+      font-size: 12px;
+      font-weight: 600;
+      background: var(--bg);
+      border: 1px solid rgba(0, 0, 0, 0.08);
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      max-width: 240px;
+    }
+    .dot {
+      width: 7px;
+      height: 7px;
+      border-radius: 50%;
+      flex-shrink: 0;
+    }
+    .dot.online { background: var(--green); }
+    .dot.offline { background: var(--red); }
+    @keyframes spin {
+      to { transform: rotate(360deg); }
+    }
+    .spinner {
+      width: 14px;
+      height: 14px;
+      border-radius: 50%;
+      border: 2px solid rgba(255, 255, 255, 0.35);
+      border-top-color: #fff;
+      animation: spin 0.7s linear infinite;
+      display: inline-block;
+      flex-shrink: 0;
+    }
+    .spinner.dark {
+      border: 2px solid rgba(0, 113, 227, 0.25);
+      border-top-color: var(--blue);
+    }
+    .nav-actions {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      flex-shrink: 0;
+    }
+    .btn {
+      border: 0;
+      cursor: pointer;
+      border-radius: 999px;
+      font-family: inherit;
+      font-size: 13px;
+      font-weight: 600;
+      padding: 8px 16px;
+      transition: transform 0.12s ease, filter 0.15s ease, background 0.15s ease;
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+    }
+    .btn:active { transform: scale(0.97); }
+    .btn-primary { background: var(--blue); color: #fff; }
+    .btn-primary:hover { filter: brightness(1.08); }
+    .btn-dark { background: var(--ink); color: #fff; }
+    .btn-ghost {
+      background: var(--bg);
+      color: var(--ink);
+      border: 1px solid rgba(0, 0, 0, 0.1);
+    }
+    .btn-ghost:hover { background: #eaeaef; }
+    .container {
+      max-width: 1080px;
+      margin: 0 auto;
+      padding: 28px 20px 64px;
+    }
+    /* Camera stage (full-screen edge-to-edge when ON) */
+    .camera-wrap {
+      display: none;
+      background: #000;
+      overflow: hidden;
+    }
+    .camera-wrap.active {
+      display: block;
+      position: fixed;
+      inset: 0;
+      z-index: 50;
+      width: 100vw;
+      height: 100vh;
+    }
+    .camera-wrap video {
+      width: 100%;
+      height: 100%;
+      object-fit: cover;
+    }
+    .cam-overlay-tl {
+      position: absolute;
+      top: 14px;
+      left: 14px;
+      display: flex;
+      flex-wrap: wrap;
+      gap: 6px;
+    }
+    .cam-overlay-bl {
+      position: absolute;
+      bottom: 14px;
+      left: 14px;
+      padding: 6px 12px;
+      border-radius: 999px;
+      background: rgba(0, 0, 0, 0.55);
+      backdrop-filter: blur(12px);
+      color: #fff;
+      font-size: 12px;
+      display: inline-flex;
+      align-items: center;
+      gap: 7px;
+    }
+    .cam-overlay-br {
+      position: absolute;
+      bottom: 14px;
+      right: 14px;
+      display: flex;
+      gap: 8px;
+    }
+    .cam-ctrl {
+      height: 36px;
+      padding: 0 14px;
+      border-radius: 999px;
+      border: 0;
+      background: rgba(255, 255, 255, 0.18);
+      backdrop-filter: blur(12px);
+      color: #fff;
+      font-size: 12px;
+      font-weight: 600;
+      cursor: pointer;
+    }
+    .cam-ctrl:hover { background: rgba(255, 255, 255, 0.3); }
+    .banner {
+      display: none;
+      align-items: center;
+      gap: 10px;
+      padding: 12px 16px;
+      border-radius: 16px;
+      background: #fff;
+      border: 1px solid rgba(0, 113, 227, 0.25);
+      margin-bottom: 20px;
+      font-size: 13px;
+      font-weight: 500;
+      box-shadow: 0 4px 14px rgba(0, 0, 0, 0.04);
+    }
+    .banner.show { display: flex; }
+    .transcript-bar {
+      display: none;
+      margin-bottom: 20px;
+      padding: 12px 16px;
+      border-radius: 16px;
+      background: #fff;
+      border: 1px solid rgba(0, 0, 0, 0.08);
+      font-size: 14px;
+      line-height: 1.45;
+    }
+    .transcript-bar.show { display: block; }
+    .transcript-role {
+      font-weight: 700;
+      color: var(--blue);
+      margin-right: 6px;
+    }
+    /* Library header & controls */
+    .lib-head {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: flex-end;
+      justify-content: space-between;
+      gap: 16px;
+      margin-bottom: 20px;
+    }
+    h1 {
+      margin: 0;
+      font-size: clamp(28px, 4vw, 44px);
+      font-weight: 700;
+      letter-spacing: -0.03em;
+      line-height: 1.08;
+    }
+    .sub {
+      margin: 6px 0 0;
+      color: var(--muted);
+      font-size: 15px;
+    }
+    .search-input {
+      width: 100%;
+      max-width: 340px;
+      padding: 11px 16px;
+      border-radius: 14px;
+      border: 1px solid rgba(0, 0, 0, 0.12);
+      background: #fff;
+      font-size: 14px;
+      font-family: inherit;
+      outline: none;
+    }
+    .search-input:focus { border-color: var(--blue); }
+    .industries {
+      display: flex;
+      gap: 8px;
+      overflow-x: auto;
+      padding-bottom: 10px;
+      margin-bottom: 10px;
+    }
+    .ind-btn {
+      border: 1px solid rgba(0, 0, 0, 0.1);
+      background: #fff;
+      color: var(--ink);
+      border-radius: 999px;
+      padding: 7px 14px;
+      font-size: 12px;
+      font-weight: 600;
+      white-space: nowrap;
+      cursor: pointer;
+    }
+    .ind-btn.active {
+      background: var(--ink);
+      color: #fff;
+      border-color: var(--ink);
+    }
+    .count-line {
+      font-size: 12px;
+      color: var(--muted);
+      margin-bottom: 18px;
+      font-weight: 500;
+    }
+    .grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fill, minmax(310px, 1fr));
+      gap: 16px;
+    }
+    .card {
+      background: #fff;
+      border-radius: 22px;
+      padding: 20px;
+      border: 1px solid rgba(0, 0, 0, 0.06);
+      display: flex;
+      flex-direction: column;
+      justify-content: space-between;
+      gap: 16px;
+      transition: transform 0.15s ease, box-shadow 0.15s ease;
+    }
+    .card:hover {
+      transform: translateY(-2px);
+      box-shadow: 0 12px 30px -12px rgba(0, 0, 0, 0.12);
+    }
+    .card.selected {
+      border-color: var(--blue);
+      box-shadow: 0 0 0 2px rgba(0, 113, 227, 0.18);
+    }
+    .badge {
+      display: inline-block;
+      padding: 3px 10px;
+      border-radius: 999px;
+      background: var(--bg);
+      color: var(--muted);
+      font-size: 11px;
+      font-weight: 600;
+      text-transform: uppercase;
+      letter-spacing: 0.03em;
+    }
+    .card h3 {
+      margin: 8px 0 2px;
+      font-size: 18px;
+      font-weight: 700;
+      letter-spacing: -0.01em;
+    }
+    .card-role {
+      font-size: 13px;
+      font-weight: 600;
+      color: var(--blue);
+      margin: 0 0 8px;
+    }
+    .card-desc {
+      margin: 0;
+      font-size: 13px;
+      line-height: 1.45;
+      color: var(--muted);
+    }
+    .caps {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 6px;
+      margin-top: 12px;
+    }
+    .cap {
+      padding: 4px 10px;
+      border-radius: 999px;
+      background: var(--bg);
+      font-size: 11px;
+      font-weight: 500;
+    }
+    .metrics {
+      display: grid;
+      grid-template-columns: repeat(3, 1fr);
+      text-align: center;
+      border-top: 1px solid rgba(0, 0, 0, 0.06);
+      padding-top: 12px;
+      margin-bottom: 12px;
+    }
+    .m-val { font-size: 15px; font-weight: 700; }
+    .m-lbl { font-size: 11px; color: var(--muted); }
+    .card-foot {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+    }
+    .lang {
+      font-size: 12px;
+      color: var(--muted);
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+  </style>
+</head>
+<body>
+  <header>
+    <div class="nav-inner">
+      <div class="brand-row">
+        <span class="brand">Pravakta</span>
+      </div>
+      <div class="nav-actions">
+        <button id="camToggleBtn" class="btn btn-primary" type="button">Turn camera on</button>
+      </div>
+    </div>
+  </header>
+
+  <main class="container">
+    <div id="syncBanner" class="banner">
+      <span id="syncBannerIcon" class="dot online"></span>
+      <span id="syncBannerText"></span>
+    </div>
+
+    <div id="cameraWrap" class="camera-wrap">
+      <video id="camVideo" autoplay playsinline muted></video>
+      <canvas id="camCanvas" style="display:none;"></canvas>
+      <div id="facePills" class="cam-overlay-tl"></div>
+      <div class="cam-overlay-bl">
+        <span id="streamDot" class="dot online"></span>
+        <span id="streamText">Live · 1 FPS</span>
+      </div>
+      <div class="cam-overlay-br">
+        <button id="flipCamBtn" class="cam-ctrl" type="button">Flip</button>
+        <button id="pauseCamBtn" class="cam-ctrl" type="button">Pause</button>
+        <button id="stopCamBtn" class="cam-ctrl" type="button">Off</button>
+      </div>
+    </div>
+
+    <div id="transcriptBar" class="transcript-bar">
+      <span id="transcriptRole" class="transcript-role"></span>
+      <span id="transcriptText"></span>
+    </div>
+
+    <div class="lib-head">
+      <div>
+        <h1>Meet the agents.</h1>
+        <p class="sub">Click any persona to load it live onto your hardware speaker.</p>
+      </div>
+      <input id="searchInput" class="search-input" type="text" placeholder="Search agents, industries, languages..." />
+    </div>
+
+    <div id="industryBar" class="industries"></div>
+    <div id="countLine" class="count-line">Loading agents...</div>
+    <div id="agentsGrid" class="grid"></div>
+  </main>
+
+  <script>
+    const INDUSTRIES = [
+      { id: "all", label: "All Industries" },
+      { id: "Vision", label: "Vision & Hardware" },
+      { id: "BFSI", label: "BFSI" },
+      { id: "Healthcare", label: "Healthcare" },
+      { id: "Retail", label: "Retail" },
+      { id: "E-Governance", label: "E-Governance" },
+      { id: "Logistics", label: "Logistics" },
+      { id: "Corporate", label: "Corporate" },
+      { id: "Real Estate", label: "Real Estate" },
+      { id: "HR", label: "HR & Recruitment" },
+      { id: "Hospitality", label: "Hospitality" },
+      { id: "Sales", label: "Sales Outreach" },
+      { id: "Finance", label: "Finance" },
+      { id: "Education", label: "Education" },
+      { id: "Manufacturing", label: "Manufacturing" },
+      { id: "Agriculture", label: "Agriculture" },
+      { id: "Transportation", label: "Transportation" },
+      { id: "Religious", label: "Religious Management" },
+      { id: "Infrastructure", label: "Infrastructure" }
+    ];
+
+    let allAgents = [];
+    let selectedIndustry = "all";
+    let searchQuery = "";
+    let activeAgentId = "pravakta-vision-ai";
+    let activeAgentName = "Pravakta Vision AI";
+    let loadingAgentId = null;
+
+    const backendUrl =
+      location.hostname.includes("pravakta.ai") || location.hostname === "localhost" || location.hostname === "127.0.0.1"
+        ? location.origin
+        : "https://hardware.pravakta.ai";
+
+    function getUrls() {
+      const httpBase = backendUrl.trim().replace(/\/+$/, "");
+      const wsBase = httpBase.replace(/^http(s?):\/\//i, "ws$1://");
+      return { httpBase, wsCameraUrl: `${wsBase}/ws/camera` };
+    }
+
+    const $ = (id) => document.getElementById(id);
+
+    function showBanner(msg, isLoading = false) {
+      $("syncBannerIcon").className = isLoading ? "spinner dark" : "dot online";
+      $("syncBannerText").textContent = msg;
+      $("syncBanner").classList.add("show");
+      clearTimeout(window._bannerTimer);
+      if (!isLoading) {
+        window._bannerTimer = setTimeout(() => $("syncBanner").classList.remove("show"), 5000);
+      }
+    }
+
+    async function checkServer() {
+      const { httpBase } = getUrls();
+      try {
+        const res = await fetch(`${httpBase}/api/status`);
+        if (!res.ok) throw new Error("offline");
+        const data = await res.json();
+        if (data.active_agent && data.active_agent.id) {
+          activeAgentId = data.active_agent.id;
+          activeAgentName = data.active_agent.name || activeAgentId;
+          renderAgents();
+        }
+        const tRes = await fetch(`${httpBase}/api/transcripts?limit=4`);
+        if (tRes.ok) {
+          const tData = await tRes.json();
+          const list = tData.transcripts || [];
+          if (list.length) {
+            const last = list[list.length - 1];
+            $("transcriptRole").textContent = last.role === "gemini" ? `${activeAgentName}:` : "You:";
+            $("transcriptText").textContent = last.text;
+            $("transcriptBar").classList.add("show");
+          } else {
+            $("transcriptBar").classList.remove("show");
+            $("transcriptText").textContent = "";
+          }
+        }
+      } catch {
+        // Backend unreachable
+      }
+    }
+
+    async function loadAgentOnSpeaker(agent) {
+      if (loadingAgentId) return;
+      loadingAgentId = agent.id;
+      activeAgentId = agent.id;
+      activeAgentName = agent.name;
+      $("transcriptBar").classList.remove("show");
+      $("transcriptText").textContent = "";
+      renderAgents();
+      showBanner(`Loading ${agent.name} onto speaker...`, true);
+      const { httpBase } = getUrls();
+      try {
+        const res = await fetch(`${httpBase}/api/agent`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ id: agent.id })
+        });
+        if (res.ok) {
+          const data = await res.json();
+          showBanner(
+            data.speaker_connected
+              ? `${agent.name} is now live on your speaker`
+              : `${agent.name} queued — will speak as soon as speaker connects`
+          );
+          checkServer();
+        } else {
+          showBanner(`Backend returned HTTP ${res.status}`);
+        }
+      } catch {
+        showBanner(`Could not reach ${httpBase}`);
+      } finally {
+        loadingAgentId = null;
+        renderAgents();
+      }
+    }
+
+    function renderIndustries() {
+      const bar = $("industryBar");
+      bar.innerHTML = "";
+      INDUSTRIES.forEach((ind) => {
+        const btn = document.createElement("button");
+        btn.type = "button";
+        btn.className = `ind-btn${selectedIndustry === ind.id ? " active" : ""}`;
+        btn.textContent = ind.label;
+        btn.onclick = () => {
+          selectedIndustry = ind.id;
+          renderIndustries();
+          renderAgents();
+        };
+        bar.appendChild(btn);
+      });
+    }
+
+    function renderAgents() {
+      const q = searchQuery.trim().toLowerCase();
+      const filtered = allAgents.filter((a) => {
+        const matchesInd = selectedIndustry === "all" ||
+          a.role.toLowerCase().includes(selectedIndustry.toLowerCase()) ||
+          a.agentRole.toLowerCase().includes(selectedIndustry.toLowerCase());
+        const matchesQ = !q ||
+          a.name.toLowerCase().includes(q) ||
+          a.role.toLowerCase().includes(q) ||
+          a.agentRole.toLowerCase().includes(q) ||
+          a.description.toLowerCase().includes(q) ||
+          a.language.toLowerCase().includes(q) ||
+          (a.capabilities || []).some((c) => c.toLowerCase().includes(q));
+        return matchesInd && matchesQ;
+      });
+
+      $("countLine").textContent = `Showing ${filtered.length} of ${allAgents.length} agents`;
+      const grid = $("agentsGrid");
+      grid.innerHTML = "";
+
+      filtered.forEach((agent) => {
+        const isSel = agent.id === activeAgentId;
+        const isLoad = agent.id === loadingAgentId;
+        const card = document.createElement("article");
+        card.className = `card${isSel ? " selected" : ""}`;
+        card.innerHTML = `
+          <div>
+            <span class="badge">${agent.role}</span>
+            <h3>${agent.name}</h3>
+            <p class="card-role">${agent.agentRole}</p>
+            <p class="card-desc">${agent.description}</p>
+            <div class="caps">${(agent.capabilities || []).map((c) => `<span class="cap">${c}</span>`).join("")}</div>
+          </div>
+          <div>
+            <div class="metrics">
+              <div><div class="m-val">${agent.resolutionRate}</div><div class="m-lbl">Resolution</div></div>
+              <div><div class="m-val">${agent.callsHandled}</div><div class="m-lbl">Interactions</div></div>
+              <div><div class="m-val">${agent.csat}</div><div class="m-lbl">CSAT</div></div>
+            </div>
+            <div class="card-foot">
+              <span class="lang">${agent.language}</span>
+              <button type="button" class="btn ${isSel ? "btn-dark" : "btn-primary"}" ${isLoad ? "disabled" : ""}>
+                ${isLoad ? '<span class="spinner"></span> Loading...' : isSel ? "✓ On speaker" : "Load on speaker"}
+              </button>
+            </div>
+          </div>
+        `;
+        card.querySelector("button").onclick = () => loadAgentOnSpeaker(agent);
+        grid.appendChild(card);
+      });
+    }
+
+    // Camera WebSocket logic
+    let camStream = null;
+    let camWs = null;
+    let camTimer = null;
+    let camStreaming = false;
+    let facingMode = "environment";
+
+    function sendFrame() {
+      const v = $("camVideo"), c = $("camCanvas");
+      if (!camWs || camWs.readyState !== WebSocket.OPEN || v.readyState < 2 || v.videoWidth === 0) return;
+      const scale = Math.min(1, 640 / v.videoWidth);
+      c.width = Math.round(v.videoWidth * scale);
+      c.height = Math.round(v.videoHeight * scale);
+      c.getContext("2d").drawImage(v, 0, 0, c.width, c.height);
+      const b64 = c.toDataURL("image/jpeg", 0.65).split(",")[1];
+      if (b64) camWs.send(JSON.stringify({ type: "video_frame", data: b64, mime_type: "image/jpeg" }));
+    }
+
+    function stopCamera() {
+      clearInterval(camTimer); camTimer = null;
+      if (camWs) { try { camWs.close(); } catch {} camWs = null; }
+      if (camStream) { camStream.getTracks().forEach((t) => t.stop()); camStream = null; }
+      $("camVideo").srcObject = null;
+      $("cameraWrap").classList.remove("active");
+      $("camToggleBtn").textContent = "Turn camera on";
+      camStreaming = false;
+    }
+
+    async function startCamera() {
+      try {
+        camStream = await navigator.mediaDevices.getUserMedia({ video: { facingMode, width: { ideal: 1280 }, height: { ideal: 720 } }, audio: false });
+        $("camVideo").srcObject = camStream;
+        $("cameraWrap").classList.add("active");
+        $("camToggleBtn").textContent = "Turn camera off";
+        const { wsCameraUrl } = getUrls();
+        camWs = new WebSocket(wsCameraUrl);
+        camWs.onopen = () => {
+          camStreaming = true;
+          $("streamText").textContent = "Live · 1 FPS";
+          $("pauseCamBtn").textContent = "Pause";
+          camTimer = setInterval(sendFrame, 1000);
+        };
+        camWs.onmessage = (e) => {
+          try {
+            const msg = JSON.parse(e.data);
+            if (msg.type === "face_recognition") {
+              const pills = (msg.recognized || []).map((n) => `<span class="pill" style="background:rgba(255,255,255,0.9);color:#1d1d1f;">✓ ${n}</span>`).join("");
+              $("facePills").innerHTML = pills;
+            } else if (msg.type === "transcript") {
+              $("transcriptRole").textContent = msg.role === "gemini" ? `${activeAgentName}:` : "You:";
+              $("transcriptText").textContent = msg.text;
+              $("transcriptBar").classList.add("show");
+            }
+          } catch {}
+        };
+        camWs.onclose = () => { camStreaming = false; clearInterval(camTimer); };
+      } catch (err) {
+        showBanner("Camera permission denied or unavailable");
+      }
+    }
+
+    $("camToggleBtn").onclick = () => (camStream ? stopCamera() : startCamera());
+    $("stopCamBtn").onclick = stopCamera;
+    $("flipCamBtn").onclick = () => {
+      facingMode = facingMode === "environment" ? "user" : "environment";
+      if (camStream) { stopCamera(); setTimeout(startCamera, 150); }
+    };
+    $("pauseCamBtn").onclick = () => {
+      if (camStreaming) {
+        clearInterval(camTimer); camTimer = null; camStreaming = false;
+        $("pauseCamBtn").textContent = "Resume";
+        $("streamText").textContent = "Paused";
+      } else {
+        camTimer = setInterval(sendFrame, 1000); camStreaming = true;
+        $("pauseCamBtn").textContent = "Pause";
+        $("streamText").textContent = "Live · 1 FPS";
+      }
+    };
+
+    $("searchInput").oninput = (e) => { searchQuery = e.target.value; renderAgents(); };
+
+    fetch(`${getUrls().httpBase}/api/agents`)
+      .then((r) => r.ok ? r.json() : Promise.reject())
+      .then((data) => {
+        allAgents = data.agents || [];
+        renderIndustries();
+        renderAgents();
+      })
+      .catch(() => {
+        fetch("/agents.json")
+          .then((r) => r.json())
+          .then((data) => {
+            allAgents = data;
+            renderIndustries();
+            renderAgents();
+          });
+      });
+
+    checkServer();
+    setInterval(checkServer, 3000);
+  </script>
+</body>
+</html>

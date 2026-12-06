@@ -16,6 +16,7 @@ RUN pip install --no-cache-dir -r requirements.txt
 RUN python -c "from insightface.app import FaceAnalysis; fa = FaceAnalysis(name='buffalo_sc', providers=['CPUExecutionProvider']); fa.prepare(ctx_id=-1, det_size=(640, 640))"
 
 COPY prompts.py company_knowledge.py vision.py server.py ./
+COPY static ./static
 COPY face-service/app.py ./face-service/app.py
 COPY start.sh ./start.sh
 RUN chmod +x ./start.sh && mkdir -p /app/data
