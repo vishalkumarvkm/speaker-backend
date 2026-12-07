@@ -21,6 +21,10 @@ import base64
 import struct
 import asyncio
 import logging
+try:
+    import audioop
+except ImportError:
+    audioop = None
 from array import array
 from collections import deque
 from contextlib import asynccontextmanager
@@ -87,9 +91,19 @@ OUT_CHUNK_BYTES = 1024  # 32 ms of 16 kHz PCM16
 NON_SPEECH_MARKERS = ("<no", "speech>", "{pause}")
 
 active_speakers: set[str] = set()
+active_speaker_sockets: dict[str, WebSocket] = {}
+device_registry: dict[str, dict] = {}
+device_personas: dict[str, dict] = {}
 _background_tasks: set[asyncio.Task] = set()
 _client: genai.Client | None = None
 _persona_restart_events: set[asyncio.Event] = set()
+_device_restart_events: dict[str, asyncio.Event] = {}
+_redis_client = None
+_redis_warned = False
+
+YSPEAK_CLOSE_REPLACED = 4009
+REDIS_URL = os.getenv("REDIS_URL", "").strip()
+REDIS_KEY_PREFIX = os.getenv("REDIS_KEY_PREFIX", "pravakta").strip() or "pravakta"
 
 VALID_GEMINI_VOICES = {"Aoede", "Charon", "Fenrir", "Kore", "Puck", "Leda", "Orus", "Zephyr"}
 
@@ -102,6 +116,52 @@ active_persona: dict = {
     "greeting": "",
     "system_instruction": ASSISTANT_SYSTEM_PROMPT,
 }
+
+
+def _is_gemini_billing_error(err: Exception) -> bool:
+    msg = str(err).lower()
+    return any(k in msg for k in ("prepayment", "credits are depleted", "spending cap", "quota"))
+
+
+async def _get_redis():
+    global _redis_client, _redis_warned
+    if not REDIS_URL:
+        return None
+    if _redis_client is not None:
+        return _redis_client
+    try:
+        import redis.asyncio as aioredis  # type: ignore
+        _redis_client = aioredis.from_url(REDIS_URL, decode_responses=True)
+        await _redis_client.ping()
+        logger.info("🗄️ [Redis] Connected for persona & config persistence")
+        return _redis_client
+    except Exception as e:
+        if not _redis_warned:
+            _redis_warned = True
+            logger.warning(f"⚠️ [Redis] Unavailable ({e}); using in-memory state")
+        _redis_client = None
+        return None
+
+
+async def _redis_set_json(suffix: str, value: dict, ttl_seconds: int = 86400 * 7):
+    client = await _get_redis()
+    if not client:
+        return
+    try:
+        await client.set(f"{REDIS_KEY_PREFIX}:{suffix}", json.dumps(value, ensure_ascii=False), ex=ttl_seconds)
+    except Exception:
+        pass
+
+
+async def _redis_get_json(suffix: str) -> dict | None:
+    client = await _get_redis()
+    if not client:
+        return None
+    try:
+        raw = await client.get(f"{REDIS_KEY_PREFIX}:{suffix}")
+        return json.loads(raw) if raw else None
+    except Exception:
+        return None
 
 
 def _resolve_gemini_voice(voice: str | None) -> str:
@@ -147,9 +207,16 @@ def get_client() -> genai.Client:
     return _client
 
 
-def build_live_config() -> types.LiveConnectConfig:
-    voice_name = _resolve_gemini_voice(active_persona.get("voice"))
-    sys_prompt = active_persona.get("system_instruction") or ASSISTANT_SYSTEM_PROMPT
+def get_device_persona(device_id: str | None = None) -> dict:
+    if device_id and device_id in device_personas:
+        return device_personas[device_id]
+    return active_persona
+
+
+def build_live_config(device_id: str | None = None) -> types.LiveConnectConfig:
+    persona = get_device_persona(device_id)
+    voice_name = _resolve_gemini_voice(persona.get("voice"))
+    sys_prompt = persona.get("system_instruction") or ASSISTANT_SYSTEM_PROMPT
     return types.LiveConnectConfig(
         response_modalities=[types.Modality.AUDIO],
         speech_config=types.SpeechConfig(
@@ -204,10 +271,19 @@ class TranscriptLog:
 
     def close(self, role: str):
         self._open.pop(role, None)
+        spawn(_redis_set_json("transcripts", {"items": self.snapshot()}, ttl_seconds=86400))
 
     def clear(self):
         self._items.clear()
         self._open.clear()
+        spawn(_redis_set_json("transcripts", {"items": []}, ttl_seconds=86400))
+
+    def restore(self, items: list[dict]):
+        self._items.clear()
+        self._open.clear()
+        for item in items[-40:]:
+            if isinstance(item, dict) and "role" in item and "text" in item:
+                self._items.append(dict(item))
 
     def snapshot(self) -> list[dict]:
         return [dict(i) for i in self._items]
@@ -353,6 +429,20 @@ def extract_pcm_from_wav(body: bytes) -> bytes:
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
+    saved_persona = await _redis_get_json("active_persona")
+    if isinstance(saved_persona, dict) and saved_persona.get("id"):
+        active_persona.update(saved_persona)
+        logger.info(f"🗄️ [Redis] Restored active persona: '{active_persona.get('name')}'")
+    saved_cfg = await _redis_get_json("config")
+    if isinstance(saved_cfg, dict) and "volume_scale" in saved_cfg:
+        global OUTPUT_VOLUME_SCALE
+        OUTPUT_VOLUME_SCALE = float(saved_cfg["volume_scale"])
+    saved_fleet = await _redis_get_json("device_personas")
+    if isinstance(saved_fleet, dict):
+        device_personas.update(saved_fleet)
+    saved_tr = await _redis_get_json("transcripts")
+    if isinstance(saved_tr, dict) and isinstance(saved_tr.get("items"), list):
+        transcripts.restore(saved_tr["items"])
     if not api_key_configured():
         logger.warning("⚠️  GEMINI_API_KEY is not set in backend/.env!")
     else:
@@ -403,6 +493,7 @@ def get_status():
         "voice": _resolve_gemini_voice(active_persona.get("voice")),
         "volume_scale": OUTPUT_VOLUME_SCALE,
         "connected_speakers": len(active_speakers),
+        "connected_devices": len(active_speaker_sockets),
         "connected_cameras": len(vision_coordinator.active_cameras),
         "vision_enabled": vision_coordinator.vision_enabled,
         "agent_mode": "vision" if vision_coordinator.vision_enabled else "voice",
@@ -441,6 +532,36 @@ def list_agents():
     return {"agents": AGENT_CATALOG_LIST, "count": len(AGENT_CATALOG_LIST)}
 
 
+@app.get("/api/devices")
+def list_devices():
+    return {
+        "connected_count": len(active_speaker_sockets),
+        "devices": list(device_registry.values()),
+    }
+
+
+@app.post("/api/device/heartbeat")
+async def device_heartbeat(request: Request):
+    try:
+        payload = await request.json()
+    except Exception:
+        payload = {}
+    client_ip = request.client.host if request.client else "unknown"
+    device_id = str(payload.get("device_id") or request.headers.get("x-device-id") or client_ip).strip().lower()
+    entry = device_registry.get(device_id, {"device_id": device_id})
+    entry.update({
+        "device_id": device_id,
+        "ip": payload.get("ip") or client_ip,
+        "mac": payload.get("mac") or entry.get("mac", ""),
+        "ssid": payload.get("ssid") or entry.get("ssid", ""),
+        "rssi": payload.get("rssi") if payload.get("rssi") is not None else entry.get("rssi"),
+        "status": "online" if device_id in active_speaker_sockets else "standby",
+        "last_seen": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+    })
+    device_registry[device_id] = entry
+    return {"status": "ok", "device": entry, "active_agent_id": active_persona.get("id")}
+
+
 @app.post("/api/agent")
 async def switch_agent(req: AgentSwitchRequest):
     stored = AGENT_CATALOG.get(req.id, {})
@@ -475,6 +596,7 @@ async def switch_agent(req: AgentSwitchRequest):
         f"🧹 [Persona] Deleted '{old_name}' & loaded '{active_persona['name']}' "
         f"(id={payload['id']}, voice={voice}) | active_speakers={len(active_speakers)}"
     )
+    await _redis_set_json("active_persona", dict(active_persona))
     for ev in list(_persona_restart_events):
         ev.set()
     agent_summary = {
@@ -496,12 +618,49 @@ async def switch_agent(req: AgentSwitchRequest):
     }
 
 
+class FleetAssignRequest(BaseModel):
+    device_id: str
+    agent_id: str
+
+
+@app.post("/api/fleet/assign")
+async def assign_fleet_device(req: FleetAssignRequest):
+    dev_id = req.device_id.strip().lower()
+    stored = AGENT_CATALOG.get(req.agent_id)
+    if not stored:
+        raise HTTPException(status_code=404, detail=f"Agent '{req.agent_id}' not found")
+    payload = dict(stored)
+    voice = _resolve_gemini_voice(payload.get("voice"))
+    persona_obj = {
+        "id": payload["id"],
+        "name": payload["name"],
+        "role": payload.get("role") or "AI Agent",
+        "agentRole": payload.get("agentRole") or payload.get("role") or "AI Assistant",
+        "voice": voice,
+        "greeting": (payload.get("greeting") or "").strip(),
+        "system_instruction": _build_persona_instruction(payload),
+    }
+    device_personas[dev_id] = persona_obj
+    await _redis_set_json("device_personas", device_personas)
+    ev = _device_restart_events.get(dev_id)
+    if ev:
+        ev.set()
+    logger.info(f"📌 [Fleet] Assigned '{persona_obj['name']}' to device_id='{dev_id}'")
+    return {
+        "status": "assigned",
+        "device_id": dev_id,
+        "agent": {"id": persona_obj["id"], "name": persona_obj["name"], "voice": voice},
+        "device_connected": dev_id in active_speaker_sockets,
+    }
+
+
 @app.post("/api/config")
-def update_config(req: ConfigUpdateRequest):
+async def update_config(req: ConfigUpdateRequest):
     global OUTPUT_VOLUME_SCALE
     if req.volume is not None:
         clamped = max(5, min(100, int(req.volume)))
         OUTPUT_VOLUME_SCALE = round(clamped / 100.0, 2)
+        await _redis_set_json("config", {"volume_scale": OUTPUT_VOLUME_SCALE})
         logger.info(f"🔊 [Config] Speaker volume set to {clamped}% (scale={OUTPUT_VOLUME_SCALE})")
     return {"status": "ok", "volume_scale": OUTPUT_VOLUME_SCALE}
 
@@ -591,8 +750,26 @@ async def websocket_audio_endpoint(websocket: WebSocket):
     ESP32 streams 16 kHz mono PCM16 up; Gemini's 24 kHz reply is resampled to
     16 kHz and streamed back, paced in real time so the ESP32 ring buffer stays stable.
     """
-    await websocket.accept()
     client_host = websocket.client.host if websocket.client else "unknown"
+    device_id = (
+        websocket.headers.get("x-device-id")
+        or websocket.query_params.get("device_id")
+        or client_host
+    ).strip().lower()
+    mac_addr = (websocket.query_params.get("mac") or "").strip().lower()
+    use_adpcm = ((websocket.query_params.get("codec") or "pcm").strip().lower() == "adpcm") and (audioop is not None)
+    adpcm_in_state = None
+    adpcm_out_state = None
+
+    if device_id in active_speaker_sockets:
+        old_ws = active_speaker_sockets[device_id]
+        logger.warning(f"⚠️ [Single Session] Device '{device_id}' reconnected; closing stale socket (code={YSPEAK_CLOSE_REPLACED})")
+        try:
+            await old_ws.close(code=YSPEAK_CLOSE_REPLACED, reason="Replaced by newer connection")
+        except Exception:
+            pass
+
+    await websocket.accept()
 
     if not api_key_configured():
         logger.error("❌ [WebSocket] Rejecting connection: GEMINI_API_KEY not configured")
@@ -600,7 +777,16 @@ async def websocket_audio_endpoint(websocket: WebSocket):
         return
 
     active_speakers.add(client_host)
-    logger.info(f"⚡ [WebSocket] ESP32 Speaker connected from {client_host}")
+    active_speaker_sockets[device_id] = websocket
+    device_registry[device_id] = {
+        "device_id": device_id,
+        "ip": client_host,
+        "mac": mac_addr,
+        "codec": "adpcm" if use_adpcm else "pcm",
+        "status": "online",
+        "last_seen": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+    }
+    logger.info(f"⚡ [WebSocket] ESP32 Speaker connected: device_id='{device_id}' ip={client_host} codec={'adpcm' if use_adpcm else 'pcm'}")
 
     loop = asyncio.get_running_loop()
     out_queue: asyncio.Queue = asyncio.Queue()   # items: (bytes, level) or None (= end of turn)
@@ -609,15 +795,18 @@ async def websocket_audio_endpoint(websocket: WebSocket):
     registered = False
     restart_event = asyncio.Event()
     _persona_restart_events.add(restart_event)
+    _device_restart_events[device_id] = restart_event
 
     try:
         while True:
             restart_event.clear()
             registered = False
-            async with get_client().aio.live.connect(model=LIVE_MODEL, config=build_live_config()) as session:
+            adpcm_out_state = None
+            cur_persona = get_device_persona(device_id)
+            async with get_client().aio.live.connect(model=LIVE_MODEL, config=build_live_config(device_id)) as session:
                 logger.info(
-                    f"✨ [WebSocket] Connected to Gemini Live API session | Persona: '{active_persona['name']}' "
-                    f"(voice={_resolve_gemini_voice(active_persona.get('voice'))})"
+                    f"✨ [WebSocket] Connected to Gemini Live API session | Device: '{device_id}' | Persona: '{cur_persona['name']}' "
+                    f"(voice={_resolve_gemini_voice(cur_persona.get('voice'))})"
                 )
                 vision_coordinator.register_session(session)
                 registered = True
@@ -625,7 +814,7 @@ async def websocket_audio_endpoint(websocket: WebSocket):
                     "type": "speaker_status", "speaker_connected": True, "speaker_ip": client_host,
                 })
 
-                custom_greeting = active_persona.get("greeting") or ""
+                custom_greeting = cur_persona.get("greeting") or ""
                 greeting = custom_greeting or (
                     OPENING_VISION_GREETING if vision_coordinator.vision_enabled else OPENING_VOICE_GREETING
                 )
@@ -633,7 +822,7 @@ async def websocket_audio_endpoint(websocket: WebSocket):
                     turns=types.Content(
                         role="user",
                         parts=[types.Part(
-                            text=f"[SYSTEM: Session started as {active_persona['name']}. Greet the user warmly right now using this exact vibe: \"{greeting}\"]"
+                            text=f"[SYSTEM: Session started as {cur_persona['name']}. Greet the user warmly right now using this exact vibe: \"{greeting}\"]"
                         )],
                     ),
                     turn_complete=True,
@@ -650,8 +839,9 @@ async def websocket_audio_endpoint(websocket: WebSocket):
                         out_queue.put_nowait((chunk, round(min(1.0, rms / 5000.0), 2)))
 
                 def flush_playback():
-                    nonlocal gate_until
+                    nonlocal gate_until, adpcm_out_state
                     gate_until = 0.0
+                    adpcm_out_state = None
                     while not out_queue.empty():
                         out_queue.get_nowait()
                     out_queue.put_nowait(None)
@@ -694,13 +884,14 @@ async def websocket_audio_endpoint(websocket: WebSocket):
 
                 async def playback_loop():
                     """Queue -> ESP32, paced against a monotonic clock (no cumulative drift)."""
-                    nonlocal gate_until
+                    nonlocal gate_until, adpcm_out_state
                     next_t = 0.0
                     last_bcast = 0.0
                     while True:
                         item = await out_queue.get()
                         if item is None:
                             next_t = 0.0
+                            adpcm_out_state = None
                             if vision_coordinator.active_cameras:
                                 spawn(vision_coordinator.broadcast_to_cameras({
                                     "type": "speech_state", "speaking": False, "level": 0.0,
@@ -711,7 +902,10 @@ async def websocket_audio_endpoint(websocket: WebSocket):
                         now = loop.time()
                         if next_t < now:
                             next_t = now
-                        await websocket.send_bytes(chunk)
+                        out_bytes = chunk
+                        if use_adpcm and audioop is not None:
+                            out_bytes, adpcm_out_state = audioop.lin2adpcm(chunk, 2, adpcm_out_state)
+                        await websocket.send_bytes(out_bytes)
                         next_t += len(chunk) / 2 / 16000
                         gate_until = next_t + ECHO_TAIL_SECONDS
 
@@ -727,6 +921,7 @@ async def websocket_audio_endpoint(websocket: WebSocket):
 
                 async def esp32_to_gemini_loop():
                     """ESP32 mic -> adaptive noise-floor VAD + pre-roll -> Gemini."""
+                    nonlocal adpcm_in_state
                     silence_ms = 0.0
                     speaking_active = False
                     noise_floor = SILENCE_RMS_THRESHOLD
@@ -736,7 +931,31 @@ async def websocket_audio_endpoint(websocket: WebSocket):
                         if msg["type"] == "websocket.disconnect":
                             logger.info("🔌 [WebSocket] ESP32 disconnected.")
                             return
-                        pcm = msg.get("bytes")
+                        if msg.get("text"):
+                            try:
+                                ctrl = json.loads(msg["text"])
+                                if isinstance(ctrl, dict) and ctrl.get("type") == "heartbeat":
+                                    entry = device_registry.get(device_id, {"device_id": device_id})
+                                    entry.update({
+                                        "device_id": device_id,
+                                        "ip": client_host,
+                                        "mac": ctrl.get("mac") or entry.get("mac", ""),
+                                        "ssid": ctrl.get("ssid") or entry.get("ssid", ""),
+                                        "rssi": ctrl.get("rssi") if ctrl.get("rssi") is not None else entry.get("rssi"),
+                                        "status": "online",
+                                        "last_seen": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+                                    })
+                                    device_registry[device_id] = entry
+                            except Exception:
+                                pass
+                            continue
+                        raw_in = msg.get("bytes")
+                        if not raw_in:
+                            continue
+                        if use_adpcm and audioop is not None:
+                            pcm, adpcm_in_state = audioop.adpcm2lin(raw_in, 2, adpcm_in_state)
+                        else:
+                            pcm = raw_in
                         if not pcm or len(pcm) < 64:
                             continue
 
@@ -811,14 +1030,25 @@ async def websocket_audio_endpoint(websocket: WebSocket):
             break
 
     except WebSocketDisconnect:
-        logger.info("🔌 [WebSocket] ESP32 disconnected.")
+        logger.info(f"🔌 [WebSocket] ESP32 '{device_id}' disconnected.")
     except Exception as e:
-        logger.error(f"❌ [WebSocket] Session error: {e}", exc_info=True)
+        if _is_gemini_billing_error(e):
+            err_msg = "Gemini API credits depleted — add billing credits at https://ai.studio/projects"
+            logger.error(f"💳 [Gemini Billing] {err_msg}")
+            await vision_coordinator.broadcast_to_cameras({"type": "error", "code": "gemini_billing", "message": err_msg})
+        else:
+            logger.error(f"❌ [WebSocket] Session error: {e}", exc_info=True)
     finally:
         _persona_restart_events.discard(restart_event)
+        if _device_restart_events.get(device_id) is restart_event:
+            _device_restart_events.pop(device_id, None)
         if registered:
             vision_coordinator.unregister_session(session)
         await vision_coordinator.broadcast_to_cameras({"type": "speaker_status", "speaker_connected": False})
+        if active_speaker_sockets.get(device_id) is websocket:
+            active_speaker_sockets.pop(device_id, None)
+        if device_id in device_registry:
+            device_registry[device_id]["status"] = "offline"
         active_speakers.discard(client_host)
         try:
             await websocket.close()
