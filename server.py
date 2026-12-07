@@ -80,9 +80,9 @@ VOICE_NAME = os.getenv("GEMINI_VOICE", "Aoede")  # Aoede, Charon, Fenrir, Kore, 
 OUTPUT_VOLUME_SCALE = float(os.getenv("OUTPUT_VOLUME_SCALE", "0.3"))
 SILENCE_RMS_THRESHOLD = float(os.getenv("SILENCE_RMS_THRESHOLD", "25.0"))
 SPEECH_PEAK_THRESHOLD = int(os.getenv("SPEECH_PEAK_THRESHOLD", "80"))
-END_OF_SPEECH_MS = int(os.getenv("END_OF_SPEECH_MS", "280"))
+END_OF_SPEECH_MS = int(os.getenv("END_OF_SPEECH_MS", "180"))
 LIVE_TIMEOUT_SECONDS = float(os.getenv("LIVE_TIMEOUT_SECONDS", "10.0"))
-ECHO_TAIL_SECONDS = float(os.getenv("ECHO_TAIL_SECONDS", "0.10"))
+ECHO_TAIL_SECONDS = float(os.getenv("ECHO_TAIL_SECONDS", "0.04"))
 PLAYBACK_LEAD_SECONDS = float(os.getenv("PLAYBACK_LEAD_SECONDS", "0.02"))
 MAX_UPLOAD_BYTES = int(os.getenv("MAX_UPLOAD_BYTES", str(2 * 1024 * 1024)))
 MAX_FRAME_BYTES = int(os.getenv("MAX_FRAME_BYTES", str(3 * 1024 * 1024)))
@@ -914,6 +914,7 @@ async def websocket_audio_endpoint(websocket: WebSocket):
                         if item is None:
                             next_t = 0.0
                             adpcm_out_state = None
+                            gate_until = min(gate_until, loop.time() + ECHO_TAIL_SECONDS)
                             if vision_coordinator.active_cameras:
                                 spawn(vision_coordinator.broadcast_to_cameras({
                                     "type": "speech_state", "speaking": False, "level": 0.0,
