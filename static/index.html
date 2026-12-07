@@ -379,6 +379,7 @@
         <span class="brand">Pravakta</span>
       </div>
       <div class="nav-actions">
+        <button id="talkPravaktaBtn" class="btn btn-ghost" type="button">Talk to Pravakta</button>
         <button id="camToggleBtn" class="btn btn-primary" type="button">Turn camera on</button>
       </div>
     </div>
@@ -426,7 +427,6 @@
   <script>
     const INDUSTRIES = [
       { id: "all", label: "All Industries" },
-      { id: "Vision", label: "Vision & Hardware" },
       { id: "BFSI", label: "BFSI" },
       { id: "Healthcare", label: "Healthcare" },
       { id: "Retail", label: "Retail" },
@@ -449,8 +449,9 @@
     let allAgents = [];
     let selectedIndustry = "all";
     let searchQuery = "";
-    let activeAgentId = "pravakta-vision-ai";
-    let activeAgentName = "Pravakta Vision AI";
+    let activeAgentId = "Pravakta";
+    let activeAgentName = "Pravakta Voice AI";
+    let prevVoiceAgentId = "Pravakta";
     let loadingAgentId = null;
 
     const backendUrl =
@@ -511,6 +512,9 @@
       loadingAgentId = agent.id;
       activeAgentId = agent.id;
       activeAgentName = agent.name;
+      if (agent.id !== "pravakta-vision-ai") {
+        prevVoiceAgentId = agent.id;
+      }
       $("transcriptBar").classList.remove("show");
       $("transcriptText").textContent = "";
       renderAgents();
@@ -577,6 +581,18 @@
       $("countLine").textContent = `Showing ${filtered.length} of ${allAgents.length} agents`;
       const grid = $("agentsGrid");
       grid.innerHTML = "";
+      const tpBtn = $("talkPravaktaBtn");
+      if (tpBtn) {
+        const isPravaktaActive = activeAgentId === "Pravakta";
+        const isPravaktaLoading = loadingAgentId === "Pravakta";
+        tpBtn.disabled = isPravaktaLoading;
+        tpBtn.className = `btn ${isPravaktaActive ? "btn-dark" : "btn-ghost"}`;
+        tpBtn.innerHTML = isPravaktaLoading
+          ? '<span class="spinner"></span> Loading...'
+          : isPravaktaActive
+          ? "✓ Talking to Pravakta"
+          : "Talk to Pravakta";
+      }
 
       filtered.forEach((agent) => {
         const isSel = agent.id === activeAgentId;
@@ -625,31 +641,61 @@
       c.height = Math.round(v.videoHeight * scale);
       c.getContext("2d").drawImage(v, 0, 0, c.width, c.height);
       const b64 = c.toDataURL("image/jpeg", 0.65).split(",")[1];
-      if (b64) camWs.send(JSON.stringify({ type: "video_frame", data: b64, mime_type: "image/jpeg" }));
+      if (b64) camWs.send(JSON.stringify({ type: "frame", data: b64, mime_type: "image/jpeg" }));
     }
 
-    function stopCamera() {
+    function switchSpeakerById(agentId, label) {
+      const { httpBase } = getUrls();
+      activeAgentId = agentId;
+      activeAgentName = label || agentId;
+      renderAgents();
+      fetch(`${httpBase}/api/agent`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ id: agentId })
+      }).then(() => checkServer()).catch(() => {});
+    }
+
+    function stopCamera(restoreVoice = true) {
       clearInterval(camTimer); camTimer = null;
-      if (camWs) { try { camWs.close(); } catch {} camWs = null; }
+      if (camWs) {
+        try {
+          if (camWs.readyState === WebSocket.OPEN) {
+            camWs.send(JSON.stringify({ type: "mode", vision_enabled: false }));
+          }
+          camWs.close();
+        } catch {}
+        camWs = null;
+      }
       if (camStream) { camStream.getTracks().forEach((t) => t.stop()); camStream = null; }
       $("camVideo").srcObject = null;
       $("cameraWrap").classList.remove("active");
       $("camToggleBtn").textContent = "Turn camera on";
       camStreaming = false;
+      if (restoreVoice && activeAgentId === "pravakta-vision-ai") {
+        const prev = allAgents.find((a) => a.id === prevVoiceAgentId);
+        switchSpeakerById(prevVoiceAgentId || "Pravakta", prev ? prev.name : "Pravakta Voice AI");
+      }
     }
 
     async function startCamera() {
       try {
+        if (activeAgentId !== "pravakta-vision-ai") {
+          prevVoiceAgentId = activeAgentId;
+        }
         camStream = await navigator.mediaDevices.getUserMedia({ video: { facingMode, width: { ideal: 1280 }, height: { ideal: 720 } }, audio: false });
         $("camVideo").srcObject = camStream;
         $("cameraWrap").classList.add("active");
         $("camToggleBtn").textContent = "Turn camera off";
+        switchSpeakerById("pravakta-vision-ai", "Pravakta Vision AI");
         const { wsCameraUrl } = getUrls();
         camWs = new WebSocket(wsCameraUrl);
         camWs.onopen = () => {
           camStreaming = true;
+          camWs.send(JSON.stringify({ type: "mode", vision_enabled: true }));
           $("streamText").textContent = "Live · 1 FPS";
           $("pauseCamBtn").textContent = "Pause";
+          sendFrame();
           camTimer = setInterval(sendFrame, 1000);
         };
         camWs.onmessage = (e) => {
@@ -671,11 +717,19 @@
       }
     }
 
-    $("camToggleBtn").onclick = () => (camStream ? stopCamera() : startCamera());
-    $("stopCamBtn").onclick = stopCamera;
+    $("talkPravaktaBtn").onclick = () => {
+      if (camStream) stopCamera(false);
+      const pAgent = allAgents.find((a) => a.id === "Pravakta") || {
+        id: "Pravakta",
+        name: "Pravakta Voice AI"
+      };
+      loadAgentOnSpeaker(pAgent);
+    };
+    $("camToggleBtn").onclick = () => (camStream ? stopCamera(true) : startCamera());
+    $("stopCamBtn").onclick = () => stopCamera(true);
     $("flipCamBtn").onclick = () => {
       facingMode = facingMode === "environment" ? "user" : "environment";
-      if (camStream) { stopCamera(); setTimeout(startCamera, 150); }
+      if (camStream) { stopCamera(false); setTimeout(startCamera, 150); }
     };
     $("pauseCamBtn").onclick = () => {
       if (camStreaming) {

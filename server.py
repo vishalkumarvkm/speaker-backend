@@ -53,6 +53,10 @@ from google.genai import types
 
 from prompts import (
     ASSISTANT_SYSTEM_PROMPT,
+    VOICE_ONLY_SYSTEM_PROMPT,
+    SHARED_SPEECH_DNA,
+    US_SPEECH_DNA,
+    REGIONAL_LANG_RULES,
     ASSISTANT_TOOLS,
     OPENING_VISION_GREETING,
     OPENING_VOICE_GREETING,
@@ -108,13 +112,13 @@ REDIS_KEY_PREFIX = os.getenv("REDIS_KEY_PREFIX", "pravakta").strip() or "pravakt
 VALID_GEMINI_VOICES = {"Aoede", "Charon", "Fenrir", "Kore", "Puck", "Leda", "Orus", "Zephyr"}
 
 active_persona: dict = {
-    "id": "pravakta-vision-ai",
-    "name": "Pravakta Vision AI",
-    "role": "Vision & Hardware",
-    "agentRole": "Multimodal Smart Speaker & Vision Agent",
+    "id": "Pravakta",
+    "name": "Pravakta Voice AI",
+    "role": "Company AI Agent",
+    "agentRole": "Voice-Only Company AI Agent",
     "voice": VOICE_NAME,
-    "greeting": "",
-    "system_instruction": ASSISTANT_SYSTEM_PROMPT,
+    "greeting": OPENING_VOICE_GREETING,
+    "system_instruction": VOICE_ONLY_SYSTEM_PROMPT,
 }
 
 
@@ -172,22 +176,39 @@ def _resolve_gemini_voice(voice: str | None) -> str:
 
 def _build_persona_instruction(payload: dict) -> str:
     pid = str(payload.get("id") or "").strip()
-    if pid in ("pravakta-vision-ai", "Pravakta", ""):
+    if pid == "pravakta-vision-ai":
         return ASSISTANT_SYSTEM_PROMPT
+    if pid in ("Pravakta", ""):
+        return VOICE_ONLY_SYSTEM_PROMPT
     name = str(payload.get("name") or "Pravakta Agent").strip()
     agent_role = str(payload.get("agentRole") or payload.get("role") or "AI Assistant").strip()
     lang = str(payload.get("language") or "Hindi / English").strip()
     desc = str(payload.get("description") or "").strip()
     custom_sys = str(payload.get("systemInstruction") or "").strip()
     body = custom_sys or f"You are {name}, {agent_role}. {desc}".strip()
+
+    pid_l = pid.lower()
+    lang_l = lang.lower()
+    is_us = ("-us" in pid_l) or ("us english" in lang_l) or any(
+        k in pid_l for k in ("elevenlabs-lauren", "elevenlabs-sarah", "elevenlabs-eryn", "elevenlabs-emily")
+    )
+    speech_dna = US_SPEECH_DNA if is_us else SHARED_SPEECH_DNA
+    regional_blocks = [
+        rule for key, rule in REGIONAL_LANG_RULES.items() if key in pid_l or key in lang_l
+    ]
+    regional_text = ("\n\n" + "\n\n".join(regional_blocks)) if regional_blocks else ""
+
     return (
+        f"{speech_dna}{regional_text}\n\n"
         f"ACTIVE PERSONA: {name} ({agent_role}).\n"
-        f"PRIMARY LANGUAGES: {lang}.\n\n"
+        f"ASSIGNED LANGUAGE(S): {lang}.\n\n"
+        "STRICT LANGUAGE RULE:\n"
+        f"- You MUST ONLY speak in your assigned language(s): {lang}.\n"
+        f"- Even if the user speaks in a different language, STILL reply ONLY in {lang}. Never switch to any unassigned language.\n\n"
         f"{body}\n\n"
-        "HARDWARE SPEAKER & VISION GUIDELINES:\n"
-        "- You are speaking live through the Pravakta Smart Speaker. Keep spoken replies natural, warm, and concise (1-3 sentences per turn unless details are requested).\n"
-        "- If a live camera feed is active, incorporate what you see naturally.\n"
-        "- Use remember_person, forget_person, or capture_lead_and_send_email tools when appropriate."
+        "VOICE-ONLY SMART SPEAKER GUIDELINES:\n"
+        "- You are a voice-only agent speaking through the Pravakta Smart Speaker. You do NOT have a camera and cannot see anything.\n"
+        "- Use capture_lead_and_send_email when the user wants to share contact details."
     )
 
 
@@ -529,7 +550,8 @@ class ConfigUpdateRequest(BaseModel):
 
 @app.get("/api/agents")
 def list_agents():
-    return {"agents": AGENT_CATALOG_LIST, "count": len(AGENT_CATALOG_LIST)}
+    voice_agents = [a for a in AGENT_CATALOG_LIST if a.get("id") != "pravakta-vision-ai"]
+    return {"agents": voice_agents, "count": len(voice_agents)}
 
 
 @app.get("/api/devices")
@@ -1113,7 +1135,7 @@ async def websocket_camera_endpoint(websocket: WebSocket):
                         "vision_enabled": vision_coordinator.vision_enabled,
                         "agent_mode": "vision" if vision_coordinator.vision_enabled else "voice",
                     })
-                elif kind == "frame" and "data" in data:
+                elif kind in ("frame", "video_frame") and "data" in data:
                     if not vision_coordinator.vision_enabled:
                         await vision_coordinator.set_vision_mode(True)
                     raw_b64 = data["data"]
