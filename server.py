@@ -98,6 +98,7 @@ active_speakers: set[str] = set()
 active_speaker_sockets: dict[str, WebSocket] = {}
 device_registry: dict[str, dict] = {}
 device_personas: dict[str, dict] = {}
+device_resumption_handles: dict[str, str] = {}
 _background_tasks: set[asyncio.Task] = set()
 _client: genai.Client | None = None
 _persona_restart_events: set[asyncio.Event] = set()
@@ -238,6 +239,7 @@ def build_live_config(device_id: str | None = None) -> types.LiveConnectConfig:
     persona = get_device_persona(device_id)
     voice_name = _resolve_gemini_voice(persona.get("voice"))
     sys_prompt = persona.get("system_instruction") or ASSISTANT_SYSTEM_PROMPT
+    resume_handle = device_resumption_handles.get(device_id) if device_id else None
     return types.LiveConnectConfig(
         response_modalities=[types.Modality.AUDIO],
         speech_config=types.SpeechConfig(
@@ -245,10 +247,12 @@ def build_live_config(device_id: str | None = None) -> types.LiveConnectConfig:
                 prebuilt_voice_config=types.PrebuiltVoiceConfig(voice_name=voice_name)
             )
         ),
+        input_audio_transcription=types.AudioTranscriptionConfig(),
         output_audio_transcription=types.AudioTranscriptionConfig(),
+        session_resumption=types.SessionResumptionConfig(handle=resume_handle),
         context_window_compression=types.ContextWindowCompressionConfig(
-            trigger_tokens=10000,
-            sliding_window=types.SlidingWindow(target_tokens=5000),
+            trigger_tokens=16000,
+            sliding_window=types.SlidingWindow(target_tokens=8000),
         ),
         tools=[ASSISTANT_TOOLS],
         system_instruction=types.Content(parts=[types.Part(text=sys_prompt)]),
@@ -613,6 +617,7 @@ async def switch_agent(req: AgentSwitchRequest):
         "system_instruction": _build_persona_instruction(payload),
     })
     transcripts.clear()
+    device_resumption_handles.clear()
 
     logger.info(
         f"🧹 [Persona] Deleted '{old_name}' & loaded '{active_persona['name']}' "
@@ -663,6 +668,7 @@ async def assign_fleet_device(req: FleetAssignRequest):
         "system_instruction": _build_persona_instruction(payload),
     }
     device_personas[dev_id] = persona_obj
+    device_resumption_handles.pop(dev_id, None)
     await _redis_set_json("device_personas", device_personas)
     ev = _device_restart_events.get(dev_id)
     if ev:
@@ -872,6 +878,10 @@ async def websocket_audio_endpoint(websocket: WebSocket):
                     """Gemini -> transcripts / tool calls / playback queue."""
                     while True:
                         async for response in session.receive():
+                            res_up = getattr(response, "session_resumption_update", None)
+                            if res_up and getattr(res_up, "new_handle", None) and getattr(res_up, "resumable", True):
+                                device_resumption_handles[device_id] = res_up.new_handle
+
                             if response.tool_call and response.tool_call.function_calls:
                                 spawn(handle_tool_calls(session, response.tool_call))
                                 continue
@@ -883,6 +893,15 @@ async def websocket_audio_endpoint(websocket: WebSocket):
                             if sc.interrupted:
                                 logger.info("✋ [WebSocket] Gemini turn interrupted")
                                 flush_playback()
+
+                            if sc.input_transcription and sc.input_transcription.text:
+                                u_chunk = sc.input_transcription.text
+                                if not any(m in u_chunk for m in NON_SPEECH_MARKERS):
+                                    u_text = transcripts.append("user", u_chunk)
+                                    spawn(vision_coordinator.broadcast_to_cameras({
+                                        "type": "transcript", "role": "user",
+                                        "text": u_text.strip(), "time": time.strftime("%H:%M:%S"),
+                                    }))
 
                             if sc.output_transcription and sc.output_transcription.text:
                                 chunk = sc.output_transcription.text

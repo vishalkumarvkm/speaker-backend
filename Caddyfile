@@ -1,0 +1,3 @@
+hardware.pravakta.ai {
+    reverse_proxy backend:8008
+}

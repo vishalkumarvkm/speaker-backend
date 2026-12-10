@@ -1,0 +1,35 @@
+services:
+  backend:
+    build: .
+    container_name: pravakta-backend
+    restart: unless-stopped
+    expose:
+      - "8008"
+    volumes:
+      - ./face-service/face_data:/app/data
+    env_file:
+      - .env
+    environment:
+      - FACE_SERVICE_URL=http://127.0.0.1:8100
+      - FACE_DATA_DIR=/app/data
+      - INSIGHTFACE_MODEL=buffalo_sc
+      - FACE_MATCH_THRESHOLD=0.42
+      - MAX_SAMPLES_PER_PERSON=5
+
+  caddy:
+    image: caddy:2-alpine
+    container_name: pravakta-caddy
+    restart: unless-stopped
+    ports:
+      - "80:80"
+      - "443:443"
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy_data:/data
+      - caddy_config:/config
+    depends_on:
+      - backend
+
+volumes:
+  caddy_data:
+  caddy_config:
