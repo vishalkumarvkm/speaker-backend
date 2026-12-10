@@ -370,9 +370,93 @@
       overflow: hidden;
       text-overflow: ellipsis;
     }
+    /* Login Screen */
+    .login-wrap {
+      min-height: 100vh;
+      display: none;
+      align-items: center;
+      justify-content: center;
+      padding: 20px;
+      background: var(--bg);
+    }
+    .login-wrap.show { display: flex; }
+    .login-card {
+      width: 100%;
+      max-width: 390px;
+      background: #fff;
+      border-radius: 26px;
+      padding: 32px 28px;
+      border: 1px solid rgba(0, 0, 0, 0.07);
+      box-shadow: 0 24px 60px -18px rgba(0, 0, 0, 0.12);
+    }
+    .login-title {
+      margin: 0;
+      font-size: 26px;
+      font-weight: 700;
+      letter-spacing: -0.02em;
+    }
+    .login-sub {
+      margin: 6px 0 22px;
+      font-size: 14px;
+      color: var(--muted);
+    }
+    .login-field {
+      margin-bottom: 14px;
+    }
+    .login-field label {
+      display: block;
+      font-size: 12px;
+      font-weight: 600;
+      color: var(--muted);
+      margin-bottom: 6px;
+    }
+    .login-field input {
+      width: 100%;
+      padding: 11px 14px;
+      border-radius: 12px;
+      border: 1px solid rgba(0, 0, 0, 0.14);
+      font-size: 14px;
+      font-family: inherit;
+      outline: none;
+    }
+    .login-field input:focus { border-color: var(--blue); }
+    .login-err {
+      display: none;
+      margin-bottom: 14px;
+      padding: 10px 12px;
+      border-radius: 12px;
+      background: rgba(255, 69, 58, 0.1);
+      color: #c92a22;
+      font-size: 13px;
+      font-weight: 500;
+    }
+    .login-err.show { display: block; }
+    #appView { display: none; }
+    #appView.show { display: block; }
   </style>
 </head>
 <body>
+  <div id="loginView" class="login-wrap show">
+    <form id="loginForm" class="login-card">
+      <div class="brand" style="color:#0071e3;margin-bottom:8px;">Pravakta</div>
+      <h2 class="login-title">Sign in</h2>
+      <p class="login-sub">Sign in to access all voice &amp; vision agents on your speaker.</p>
+      <div id="loginErr" class="login-err"></div>
+      <div class="login-field">
+        <label for="loginUser">Username</label>
+        <input id="loginUser" type="text" autocomplete="username" placeholder="admin" required />
+      </div>
+      <div class="login-field">
+        <label for="loginPass">Password</label>
+        <input id="loginPass" type="password" autocomplete="current-password" placeholder="••••••••" required />
+      </div>
+      <button id="loginSubmitBtn" class="btn btn-primary" type="submit" style="width:100%;justify-content:center;padding:12px 16px;font-size:14px;">
+        Sign In
+      </button>
+    </form>
+  </div>
+
+  <div id="appView">
   <header>
     <div class="nav-inner">
       <div class="brand-row">
@@ -381,6 +465,7 @@
       <div class="nav-actions">
         <button id="talkPravaktaBtn" class="btn btn-ghost" type="button">Talk to Pravakta</button>
         <button id="camToggleBtn" class="btn btn-primary" type="button">Turn camera on</button>
+        <button id="logoutBtn" class="btn btn-ghost" type="button">Logout</button>
       </div>
     </div>
   </header>
@@ -423,6 +508,7 @@
     <div id="countLine" class="count-line">Loading agents...</div>
     <div id="agentsGrid" class="grid"></div>
   </main>
+  </div>
 
   <script>
     const INDUSTRIES = [
@@ -745,25 +831,81 @@
 
     $("searchInput").oninput = (e) => { searchQuery = e.target.value; renderAgents(); };
 
-    fetch(`${getUrls().httpBase}/api/agents`)
-      .then((r) => r.ok ? r.json() : Promise.reject())
-      .then((data) => {
-        allAgents = data.agents || [];
-        renderIndustries();
-        renderAgents();
-      })
-      .catch(() => {
-        fetch("/agents.json")
-          .then((r) => r.json())
-          .then((data) => {
-            allAgents = data;
-            renderIndustries();
-            renderAgents();
-          });
-      });
+    let pollTimer = null;
+    let isAuthenticated = false;
 
-    checkServer();
-    setInterval(checkServer, 3000);
+    function showLoginScreen() {
+      isAuthenticated = false;
+      clearInterval(pollTimer); pollTimer = null;
+      if (camStream) stopCamera(false);
+      $("appView").classList.remove("show");
+      $("loginView").classList.add("show");
+    }
+
+    function enterApp() {
+      isAuthenticated = true;
+      $("loginView").classList.remove("show");
+      $("appView").classList.add("show");
+      fetch(`${getUrls().httpBase}/api/agents`, { credentials: "include" })
+        .then((r) => {
+          if (r.status === 401) { showLoginScreen(); return Promise.reject(); }
+          return r.json();
+        })
+        .then((data) => {
+          allAgents = data.agents || [];
+          renderIndustries();
+          renderAgents();
+        })
+        .catch(() => {});
+      checkServer();
+      clearInterval(pollTimer);
+      pollTimer = setInterval(checkServer, 3000);
+    }
+
+    $("loginForm").onsubmit = async (e) => {
+      e.preventDefault();
+      const errEl = $("loginErr");
+      const btn = $("loginSubmitBtn");
+      errEl.classList.remove("show");
+      btn.disabled = true;
+      btn.innerHTML = '<span class="spinner"></span> Signing in...';
+      try {
+        const res = await fetch(`${getUrls().httpBase}/api/login`, {
+          method: "POST",
+          credentials: "include",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            username: $("loginUser").value.trim(),
+            password: $("loginPass").value
+          })
+        });
+        if (!res.ok) {
+          const d = await res.json().catch(() => ({}));
+          errEl.textContent = d.detail || "Invalid username or password";
+          errEl.classList.add("show");
+        } else {
+          $("loginPass").value = "";
+          enterApp();
+        }
+      } catch {
+        errEl.textContent = "Cannot reach backend server";
+        errEl.classList.add("show");
+      } finally {
+        btn.disabled = false;
+        btn.textContent = "Sign In";
+      }
+    };
+
+    $("logoutBtn").onclick = async () => {
+      try {
+        await fetch(`${getUrls().httpBase}/api/logout`, { method: "POST", credentials: "include" });
+      } catch {}
+      showLoginScreen();
+    };
+
+    fetch(`${getUrls().httpBase}/api/auth/me`, { credentials: "include" })
+      .then((r) => (r.ok ? enterApp() : showLoginScreen()))
+      .catch(() => showLoginScreen());
   </script>
 </body>
 </html>

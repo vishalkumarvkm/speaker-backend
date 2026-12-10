@@ -14,6 +14,9 @@ Endpoints
 
 import os
 import sys
+import hmac
+import hashlib
+import secrets
 import math
 import time
 import json
@@ -37,6 +40,7 @@ except ImportError:
     np = None  # Pure-Python fallback when running outside Docker without numpy
 from dotenv import load_dotenv
 from fastapi import (
+    Depends,
     FastAPI,
     HTTPException,
     Request,
@@ -90,6 +94,12 @@ ALLOWED_ORIGINS = [
     o.strip() for o in os.getenv("ALLOWED_ORIGINS", "*").split(",") if o.strip()
 ] or ["*"]
 
+ADMIN_USERNAME = os.getenv("ADMIN_USERNAME", "admin").strip()
+ADMIN_PASSWORD = os.getenv("ADMIN_PASSWORD", "pravakta123")
+AUTH_SECRET = os.getenv("AUTH_SECRET", "").strip() or secrets.token_hex(32)
+AUTH_COOKIE_NAME = "pravakta_session"
+AUTH_TTL_SECONDS = int(os.getenv("AUTH_TTL_SECONDS", str(86400 * 7)))
+
 PCM_BYTES_PER_MS = 32  # 16 kHz * 2 bytes / 1000
 OUT_CHUNK_BYTES = 1024  # 32 ms of 16 kHz PCM16
 NON_SPEECH_MARKERS = ("<no", "speech>", "{pause}")
@@ -121,6 +131,52 @@ active_persona: dict = {
     "greeting": OPENING_VOICE_GREETING,
     "system_instruction": VOICE_ONLY_SYSTEM_PROMPT,
 }
+
+
+def _sign_session_token(username: str) -> str:
+    exp = int(time.time()) + AUTH_TTL_SECONDS
+    payload = f"{username}:{exp}"
+    sig = hmac.new(AUTH_SECRET.encode("utf-8"), payload.encode("utf-8"), hashlib.sha256).hexdigest()
+    return f"{payload}:{sig}"
+
+
+def _verify_session_token(token: str | None) -> str | None:
+    if not token or token.count(":") != 2:
+        return None
+    username, exp_str, sig = token.split(":", 2)
+    try:
+        if int(exp_str) < int(time.time()):
+            return None
+    except ValueError:
+        return None
+    expected = hmac.new(
+        AUTH_SECRET.encode("utf-8"),
+        f"{username}:{exp_str}".encode("utf-8"),
+        hashlib.sha256,
+    ).hexdigest()
+    if hmac.compare_digest(sig, expected):
+        return username
+    return None
+
+
+def _extract_token_from_headers_or_cookies(cookies: dict, auth_header: str | None, query_token: str | None = None) -> str | None:
+    if auth_header and auth_header.lower().startswith("bearer "):
+        return auth_header[7:].strip()
+    if query_token:
+        return query_token.strip()
+    return cookies.get(AUTH_COOKIE_NAME)
+
+
+def require_auth(request: Request) -> str:
+    tok = _extract_token_from_headers_or_cookies(
+        request.cookies,
+        request.headers.get("authorization"),
+        request.query_params.get("token"),
+    )
+    user = _verify_session_token(tok)
+    if not user:
+        raise HTTPException(status_code=401, detail="Authentication required")
+    return user
 
 
 def _is_gemini_billing_error(err: Exception) -> bool:
@@ -552,14 +608,54 @@ class ConfigUpdateRequest(BaseModel):
     volume: int | None = None
 
 
+class LoginRequest(BaseModel):
+    username: str
+    password: str
+
+
+@app.post("/api/login")
+def login(req: LoginRequest, response: Response):
+    u_ok = hmac.compare_digest(req.username.strip(), ADMIN_USERNAME)
+    p_ok = hmac.compare_digest(req.password, ADMIN_PASSWORD)
+    if not (u_ok and p_ok):
+        raise HTTPException(status_code=401, detail="Invalid username or password")
+    token = _sign_session_token(ADMIN_USERNAME)
+    response.set_cookie(
+        key=AUTH_COOKIE_NAME,
+        value=token,
+        httponly=True,
+        samesite="lax",
+        max_age=AUTH_TTL_SECONDS,
+        path="/",
+    )
+    logger.info(f"🔐 [Auth] User '{ADMIN_USERNAME}' signed in")
+    return {"status": "ok", "username": ADMIN_USERNAME, "token": token}
+
+
+@app.post("/api/logout")
+def logout(response: Response):
+    response.delete_cookie(key=AUTH_COOKIE_NAME, path="/")
+    return {"status": "ok"}
+
+
+@app.get("/api/auth/me")
+def auth_me(user: str = Depends(require_auth)):
+    return {"authenticated": True, "username": user}
+
+
 @app.get("/api/agents")
-def list_agents():
+def list_agents(user: str = Depends(require_auth)):
     voice_agents = [a for a in AGENT_CATALOG_LIST if a.get("id") != "pravakta-vision-ai"]
     return {"agents": voice_agents, "count": len(voice_agents)}
 
 
+@app.get("/agents.json")
+def get_agents_json_protected(user: str = Depends(require_auth)):
+    return AGENT_CATALOG_LIST
+
+
 @app.get("/api/devices")
-def list_devices():
+def list_devices(user: str = Depends(require_auth)):
     return {
         "connected_count": len(active_speaker_sockets),
         "devices": list(device_registry.values()),
@@ -589,7 +685,7 @@ async def device_heartbeat(request: Request):
 
 
 @app.post("/api/agent")
-async def switch_agent(req: AgentSwitchRequest):
+async def switch_agent(req: AgentSwitchRequest, user: str = Depends(require_auth)):
     stored = AGENT_CATALOG.get(req.id, {})
     payload = {
         "id": req.id,
@@ -651,7 +747,7 @@ class FleetAssignRequest(BaseModel):
 
 
 @app.post("/api/fleet/assign")
-async def assign_fleet_device(req: FleetAssignRequest):
+async def assign_fleet_device(req: FleetAssignRequest, user: str = Depends(require_auth)):
     dev_id = req.device_id.strip().lower()
     stored = AGENT_CATALOG.get(req.agent_id)
     if not stored:
@@ -683,7 +779,7 @@ async def assign_fleet_device(req: FleetAssignRequest):
 
 
 @app.post("/api/config")
-async def update_config(req: ConfigUpdateRequest):
+async def update_config(req: ConfigUpdateRequest, user: str = Depends(require_auth)):
     global OUTPUT_VOLUME_SCALE
     if req.volume is not None:
         clamped = max(5, min(100, int(req.volume)))
@@ -694,7 +790,7 @@ async def update_config(req: ConfigUpdateRequest):
 
 
 @app.get("/api/transcripts")
-def get_transcripts():
+def get_transcripts(user: str = Depends(require_auth)):
     return transcripts.snapshot()
 
 
@@ -1106,6 +1202,14 @@ async def websocket_audio_endpoint(websocket: WebSocket):
 @app.websocket("/ws/camera")
 async def websocket_camera_endpoint(websocket: WebSocket):
     """Receives JPEG frames (binary, or JSON {type:'frame', data:<base64>}) and forwards them to Gemini."""
+    tok = _extract_token_from_headers_or_cookies(
+        websocket.cookies,
+        websocket.headers.get("authorization"),
+        websocket.query_params.get("token"),
+    )
+    if not _verify_session_token(tok):
+        await websocket.close(code=4401, reason="Authentication required")
+        return
     await websocket.accept()
     client_host = websocket.client.host if websocket.client else "unknown"
     vision_coordinator.active_cameras.add(websocket)
