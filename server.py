@@ -24,13 +24,6 @@ import base64
 import struct
 import asyncio
 import logging
-import zipfile
-import urllib.request
-try:
-    import vosk
-    vosk.SetLogLevel(-1)
-except ImportError:
-    vosk = None
 try:
     import audioop
 except ImportError:
@@ -89,21 +82,10 @@ STATIC_DIR = os.path.join(BASE_DIR, "static")
 LIVE_MODEL = os.getenv("GEMINI_LIVE_MODEL", "gemini-3.8-live")
 VOICE_NAME = os.getenv("GEMINI_VOICE", "Aoede")  # Aoede, Charon, Fenrir, Kore, Puck
 OUTPUT_VOLUME_SCALE = float(os.getenv("OUTPUT_VOLUME_SCALE", "0.3"))
-SILENCE_RMS_THRESHOLD = float(os.getenv("SILENCE_RMS_THRESHOLD", "35.0"))
-SPEECH_PEAK_THRESHOLD = int(os.getenv("SPEECH_PEAK_THRESHOLD", "90"))
-MIN_SPEECH_MS = int(os.getenv("MIN_SPEECH_MS", "120"))
+SILENCE_RMS_THRESHOLD = float(os.getenv("SILENCE_RMS_THRESHOLD", "25.0"))
+SPEECH_PEAK_THRESHOLD = int(os.getenv("SPEECH_PEAK_THRESHOLD", "80"))
 END_OF_SPEECH_MS = int(os.getenv("END_OF_SPEECH_MS", "180"))
 LIVE_TIMEOUT_SECONDS = float(os.getenv("LIVE_TIMEOUT_SECONDS", "10.0"))
-WAKE_WORD_ENABLED = os.getenv("WAKE_WORD_ENABLED", "true").strip().lower() in ("1", "true", "yes", "on")
-WAKE_WORD = os.getenv("WAKE_WORD", "pravakta").strip().lower() or "pravakta"
-WAKE_WORD_ALIASES = tuple({
-    WAKE_WORD,
-    "pravakta", "pravaktha", "prabhakta", "provakta", "parvakta", "parbhakta", "paravakta",
-    "pravakta ai", "hey pravakta", "ok pravakta",
-})
-IDLE_SLEEP_SECONDS = float(os.getenv("IDLE_SLEEP_SECONDS", "30.0"))
-VOSK_MODEL_DIR = os.getenv("VOSK_MODEL_DIR", os.path.join(BASE_DIR, "models", "vosk-model-small-en-in-0.4")).strip()
-VOSK_MODEL_URL = "https://alphacephei.com/vosk/models/vosk-model-small-en-in-0.4.zip"
 ECHO_TAIL_SECONDS = float(os.getenv("ECHO_TAIL_SECONDS", "0.04"))
 PLAYBACK_LEAD_SECONDS = float(os.getenv("PLAYBACK_LEAD_SECONDS", "0.02"))
 MAX_UPLOAD_BYTES = int(os.getenv("MAX_UPLOAD_BYTES", str(2 * 1024 * 1024)))
@@ -489,58 +471,6 @@ def _clamp(v: int) -> int:
 
 
 _PCM_LE_DTYPE = np.dtype("<i2") if np is not None else None
-_vosk_model = None
-_vosk_load_attempted = False
-
-
-def _get_vosk_model():
-    """Load (or download once) the lightweight Vosk model for wake-word detection."""
-    global _vosk_model, _vosk_load_attempted
-    if _vosk_model is not None or _vosk_load_attempted or vosk is None:
-        return _vosk_model
-    _vosk_load_attempted = True
-    try:
-        if not os.path.isdir(VOSK_MODEL_DIR):
-            models_parent = os.path.dirname(VOSK_MODEL_DIR)
-            os.makedirs(models_parent, exist_ok=True)
-            zip_path = os.path.join(models_parent, "vosk-model.zip")
-            logger.info(f"⬇️ [WakeWord] Downloading Vosk model to {VOSK_MODEL_DIR}...")
-            urllib.request.urlretrieve(VOSK_MODEL_URL, zip_path)
-            with zipfile.ZipFile(zip_path, "r") as zf:
-                zf.extractall(models_parent)
-            if os.path.exists(zip_path):
-                os.remove(zip_path)
-        if os.path.isdir(VOSK_MODEL_DIR):
-            _vosk_model = vosk.Model(VOSK_MODEL_DIR)
-            logger.info(f"🎙️ [WakeWord] Vosk model ready ({VOSK_MODEL_DIR})")
-    except Exception as ex:
-        logger.warning(f"⚠️ [WakeWord] Vosk unavailable ({ex}); falling back to voice/button wake")
-        _vosk_model = None
-    return _vosk_model
-
-
-def _matches_wake_word(text: str) -> bool:
-    norm = " ".join((text or "").lower().strip().split())
-    if not norm:
-        return False
-    return any(alias in norm for alias in WAKE_WORD_ALIASES)
-
-
-def highpass_pcm16(pcm: bytes, prev_in: float = 0.0, prev_out: float = 0.0) -> tuple[bytes, float, float]:
-    """1st-order ~100 Hz high-pass filter at 16 kHz to remove AC/fan hum and thumps."""
-    usable = len(pcm) & ~1
-    if usable < 2:
-        return pcm, prev_in, prev_out
-    alpha = 0.96
-    samples = _to_samples(pcm)
-    out = array("h")
-    x_prev, y_prev = prev_in, prev_out
-    for x in samples:
-        y = alpha * (y_prev + x - x_prev)
-        x_prev = float(x)
-        y_prev = y
-        out.append(_clamp(int(y)))
-    return _to_bytes(out), x_prev, y_prev
 
 
 def calculate_rms(pcm: bytes) -> tuple[float, int]:
@@ -1134,90 +1064,6 @@ async def websocket_audio_endpoint(websocket: WebSocket):
     _device_restart_events[device_id] = restart_event
 
     use_resumption = True
-    needs_wake = WAKE_WORD_ENABLED
-    woke_from_sleep = False
-    hp_x, hp_y = 0.0, 0.0
-
-    async def _wait_for_wake_word() -> bool:
-        """Listen in low-cost standby until 'Pravakta' (or manual wake / persona switch) triggers."""
-        nonlocal adpcm_in_state, hp_x, hp_y
-        model = await asyncio.to_thread(_get_vosk_model)
-        rec = vosk.KaldiRecognizer(model, 16000) if (model is not None and vosk is not None) else None
-        noise_floor = SILENCE_RMS_THRESHOLD
-        logger.info(f"👂 [WakeWord] '{device_id}' in standby — say '{WAKE_WORD}' to activate...")
-        while device_id not in disabled_devices:
-            recv_task = asyncio.create_task(websocket.receive())
-            rst_task = asyncio.create_task(restart_event.wait())
-            done, pending = await asyncio.wait({recv_task, rst_task}, return_when=asyncio.FIRST_COMPLETED)
-            for t in pending:
-                t.cancel()
-            await asyncio.gather(*pending, return_exceptions=True)
-
-            if rst_task in done and restart_event.is_set():
-                restart_event.clear()
-                logger.info(f"⚡ [WakeWord] '{device_id}' woken by persona/UI change")
-                return True
-
-            if recv_task not in done:
-                continue
-            msg = recv_task.result()
-            if msg.get("type") == "websocket.disconnect":
-                return False
-            if msg.get("text"):
-                try:
-                    ctrl = json.loads(msg["text"])
-                    if isinstance(ctrl, dict):
-                        if ctrl.get("type") == "wake":
-                            logger.info(f"🎙️ [WakeWord] '{device_id}' woken by device button/event")
-                            return True
-                        if ctrl.get("type") == "heartbeat":
-                            entry = device_registry.get(device_id, {"device_id": device_id})
-                            entry.update({
-                                "device_id": device_id,
-                                "ip": client_host,
-                                "mac": ctrl.get("mac") or entry.get("mac", ""),
-                                "ssid": ctrl.get("ssid") or entry.get("ssid", ""),
-                                "rssi": ctrl.get("rssi") if ctrl.get("rssi") is not None else entry.get("rssi"),
-                                "status": "online",
-                                "last_seen": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
-                            })
-                            device_registry[device_id] = entry
-                except Exception:
-                    pass
-                continue
-
-            raw_in = msg.get("bytes")
-            if not raw_in:
-                continue
-            if use_adpcm and audioop is not None:
-                pcm, adpcm_in_state = audioop.adpcm2lin(raw_in, 2, adpcm_in_state)
-            else:
-                pcm = raw_in
-            if not pcm or len(pcm) < 64:
-                continue
-
-            pcm_hp, hp_x, hp_y = highpass_pcm16(pcm, hp_x, hp_y)
-            rms, peak = calculate_rms(pcm_hp)
-            vad_thresh = max(SILENCE_RMS_THRESHOLD, noise_floor * 2.2)
-            if rms <= vad_thresh or peak <= SPEECH_PEAK_THRESHOLD:
-                noise_floor = 0.92 * noise_floor + 0.08 * min(rms, 120.0)
-                continue
-
-            if rec is not None:
-                if rec.AcceptWaveform(pcm_hp):
-                    res = json.loads(rec.Result() or "{}")
-                    heard = res.get("text", "")
-                else:
-                    res = json.loads(rec.PartialResult() or "{}")
-                    heard = res.get("partial", "")
-                if _matches_wake_word(heard):
-                    logger.info(f"🎙️ [WakeWord] Detected '{heard}' on '{device_id}' -> Activating Gemini Live!")
-                    return True
-            else:
-                # Fallback if Vosk model couldn't load: wake on clear sustained voice
-                logger.info(f"🎙️ [WakeWord] Voice activity detected on '{device_id}' -> Activating Gemini Live!")
-                return True
-        return True
 
     try:
         while True:
@@ -1240,13 +1086,6 @@ async def websocket_audio_endpoint(websocket: WebSocket):
                     if restart_event.is_set():
                         restart_event.clear()
                 logger.info(f"▶️ [Fleet] Device '{device_id}' reactivated; opening Gemini session.")
-            if WAKE_WORD_ENABLED and needs_wake:
-                woke = await _wait_for_wake_word()
-                if not woke:
-                    return
-                if device_id in disabled_devices:
-                    continue
-                needs_wake = False
             cur_persona = get_device_persona(device_id)
             try:
                 async with get_client().aio.live.connect(
@@ -1269,11 +1108,6 @@ async def websocket_audio_endpoint(websocket: WebSocket):
                             f"[SYSTEM: Say ONLY these exact words briefly and clearly, nothing else: \"{announce}\"]"
                         )
                         cur_persona["announce"] = ""
-                    elif woke_from_sleep and (device_history.get(device_id) or device_resumption_handles.get(device_id)):
-                        startup_prompt = (
-                            "[SYSTEM: You just woke up from brief standby. Continue the existing conversation naturally. "
-                            "Say only a quick 1-2 word acknowledgement like \"Ji, boliye\" or \"Yes, go ahead\" in the user's language.]"
-                        )
                     else:
                         custom_greeting = cur_persona.get("greeting") or ""
                         greeting = custom_greeting or (
@@ -1282,7 +1116,6 @@ async def websocket_audio_endpoint(websocket: WebSocket):
                         startup_prompt = (
                             f"[SYSTEM: Session started as {cur_persona['name']}. Greet the user warmly right now using this exact vibe: \"{greeting}\"]"
                         )
-                    woke_from_sleep = False
                     await session.send_client_content(
                         turns=types.Content(
                             role="user",
@@ -1400,13 +1233,12 @@ async def websocket_audio_endpoint(websocket: WebSocket):
                                 await asyncio.sleep(delay)
 
                     async def esp32_to_gemini_loop():
-                        """ESP32 mic -> 100 Hz high-pass + adaptive VAD + hold + pre-roll -> Gemini."""
-                        nonlocal adpcm_in_state, hp_x, hp_y, last_activity_ts
+                        """ESP32 mic -> adaptive noise-floor VAD + pre-roll -> Gemini."""
+                        nonlocal adpcm_in_state
                         silence_ms = 0.0
-                        speech_hold_ms = 0.0
                         speaking_active = False
                         noise_floor = SILENCE_RMS_THRESHOLD
-                        pre_roll: deque[bytes] = deque(maxlen=4)  # ~128ms pre-speech buffer so word starts aren't clipped
+                        pre_roll: deque[bytes] = deque(maxlen=3)  # ~96ms pre-speech buffer so word starts aren't clipped
                         while True:
                             msg = await websocket.receive()
                             if msg["type"] == "websocket.disconnect":
@@ -1440,82 +1272,47 @@ async def websocket_audio_endpoint(websocket: WebSocket):
                             if not pcm or len(pcm) < 64:
                                 continue
 
-                            pcm_hp, hp_x, hp_y = highpass_pcm16(pcm, hp_x, hp_y)
-
                             # Echo gate: ignore the mic while the speaker is (or just was) playing.
                             if loop.time() < gate_until or not out_queue.empty():
                                 speaking_active = False
                                 silence_ms = 0.0
-                                speech_hold_ms = 0.0
-                                last_activity_ts = loop.time()
-                                pre_roll.append(pcm_hp)
+                                pre_roll.append(pcm)
                                 continue
 
-                            rms, peak = calculate_rms(pcm_hp)
+                            rms, peak = calculate_rms(pcm)
                             vad_rms_thresh = max(SILENCE_RMS_THRESHOLD, noise_floor * 2.2)
-                            frame_ms = len(pcm_hp) / PCM_BYTES_PER_MS
 
                             if rms > vad_rms_thresh and peak > SPEECH_PEAK_THRESHOLD:
-                                speech_hold_ms += frame_ms
                                 if not speaking_active:
-                                    pre_roll.append(pcm_hp)
-                                    if speech_hold_ms >= MIN_SPEECH_MS:
-                                        speaking_active = True
-                                        last_activity_ts = loop.time()
-                                        for pre in pre_roll:
-                                            await session.send_realtime_input(
-                                                audio=types.Blob(data=clean_and_normalize_audio(pre), mime_type="audio/pcm;rate=16000")
-                                            )
-                                        pre_roll.clear()
-                                else:
-                                    last_activity_ts = loop.time()
-                                    silence_ms = 0.0
-                                    await session.send_realtime_input(
-                                        audio=types.Blob(data=clean_and_normalize_audio(pcm_hp), mime_type="audio/pcm;rate=16000")
-                                    )
-                            elif speaking_active:
-                                last_activity_ts = loop.time()
-                                silence_ms += frame_ms
+                                    speaking_active = True
+                                    for pre in pre_roll:
+                                        await session.send_realtime_input(
+                                            audio=types.Blob(data=clean_and_normalize_audio(pre), mime_type="audio/pcm;rate=16000")
+                                        )
+                                    pre_roll.clear()
+                                silence_ms = 0.0
                                 await session.send_realtime_input(
-                                    audio=types.Blob(data=clean_and_normalize_audio(pcm_hp), mime_type="audio/pcm;rate=16000")
+                                    audio=types.Blob(data=clean_and_normalize_audio(pcm), mime_type="audio/pcm;rate=16000")
+                                )
+                            elif speaking_active:
+                                silence_ms += len(pcm) / PCM_BYTES_PER_MS
+                                await session.send_realtime_input(
+                                    audio=types.Blob(data=clean_and_normalize_audio(pcm), mime_type="audio/pcm;rate=16000")
                                 )
                                 if silence_ms >= END_OF_SPEECH_MS:
                                     logger.info("⚡ [WebSocket] User finished speaking -> Triggering Gemini response!")
                                     await session.send_realtime_input(audio_stream_end=True)
                                     speaking_active = False
                                     silence_ms = 0.0
-                                    speech_hold_ms = 0.0
                             else:
-                                speech_hold_ms = 0.0
                                 # Smoothly track ambient room noise floor while idle
                                 noise_floor = 0.92 * noise_floor + 0.08 * min(rms, 120.0)
-                                pre_roll.append(pcm_hp)
-
-                    last_activity_ts = loop.time()
-                    sleep_triggered = False
-
-                    async def idle_watchdog():
-                        nonlocal sleep_triggered
-                        if not WAKE_WORD_ENABLED or IDLE_SLEEP_SECONDS <= 0:
-                            await asyncio.Future()
-                            return
-                        while True:
-                            await asyncio.sleep(1.0)
-                            if not out_queue.empty() or loop.time() < gate_until:
-                                continue
-                            if (loop.time() - last_activity_ts) >= IDLE_SLEEP_SECONDS:
-                                logger.info(
-                                    f"😴 [IdleSleep] No speech for {int(IDLE_SLEEP_SECONDS)}s on '{device_id}' "
-                                    f"-> closing Gemini session & returning to wake-word standby"
-                                )
-                                sleep_triggered = True
-                                return
+                                pre_roll.append(pcm)
 
                     tasks = [
                         asyncio.create_task(gemini_to_queue_loop(), name="gemini_to_queue"),
                         asyncio.create_task(playback_loop(), name="playback"),
                         asyncio.create_task(esp32_to_gemini_loop(), name="esp32_to_gemini"),
-                        asyncio.create_task(idle_watchdog(), name="idle_watchdog"),
                         asyncio.create_task(restart_event.wait(), name="persona_restart"),
                     ]
                     try:
@@ -1531,19 +1328,6 @@ async def websocket_audio_endpoint(websocket: WebSocket):
                         for t in tasks:
                             t.cancel()
                         await asyncio.gather(*tasks, return_exceptions=True)
-
-                if sleep_triggered:
-                    if registered:
-                        vision_coordinator.unregister_session(session)
-                        registered = False
-                    flush_playback()
-                    try:
-                        await websocket.send_text('{"type":"sleep"}')
-                    except Exception:
-                        pass
-                    needs_wake = True
-                    woke_from_sleep = True
-                    continue
 
                 if restart_event.is_set():
                     if registered:

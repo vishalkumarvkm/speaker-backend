@@ -12,4 +12,3 @@ opencv-python-headless>=4.9.0.80
 onnxruntime>=1.17.0
 insightface>=0.7.3
 redis>=5.0.0
-vosk>=0.3.45
