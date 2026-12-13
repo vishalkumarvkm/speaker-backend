@@ -108,6 +108,7 @@ active_speakers: set[str] = set()
 active_speaker_sockets: dict[str, WebSocket] = {}
 device_registry: dict[str, dict] = {}
 device_personas: dict[str, dict] = {}
+device_labels: dict[str, str] = {}
 device_resumption_handles: dict[str, str] = {}
 _background_tasks: set[asyncio.Task] = set()
 _client: genai.Client | None = None
@@ -523,6 +524,9 @@ async def lifespan(app: FastAPI):
     saved_fleet = await _redis_get_json("device_personas")
     if isinstance(saved_fleet, dict):
         device_personas.update(saved_fleet)
+    saved_labels = await _redis_get_json("device_labels")
+    if isinstance(saved_labels, dict):
+        device_labels.update(saved_labels)
     saved_tr = await _redis_get_json("transcripts")
     if isinstance(saved_tr, dict) and isinstance(saved_tr.get("items"), list):
         transcripts.restore(saved_tr["items"])
@@ -656,12 +660,54 @@ def get_agents_json_protected(user: str = Depends(require_auth)):
     return AGENT_CATALOG_LIST
 
 
+class FleetRenameRequest(BaseModel):
+    device_id: str
+    label: str
+
+
 @app.get("/api/devices")
 def list_devices(user: str = Depends(require_auth)):
+    enriched = []
+    seen = set()
+    for dev_id, info in device_registry.items():
+        seen.add(dev_id)
+        p = get_device_persona(dev_id)
+        enriched.append({
+            **info,
+            "label": device_labels.get(dev_id, info.get("label", "")),
+            "online": dev_id in active_speaker_sockets,
+            "assigned_agent": {"id": p.get("id", ""), "name": p.get("name", "")},
+        })
+    for dev_id, lbl in device_labels.items():
+        if dev_id not in seen:
+            p = get_device_persona(dev_id)
+            enriched.append({
+                "device_id": dev_id,
+                "label": lbl,
+                "status": "offline",
+                "online": False,
+                "assigned_agent": {"id": p.get("id", ""), "name": p.get("name", "")},
+            })
     return {
         "connected_count": len(active_speaker_sockets),
-        "devices": list(device_registry.values()),
+        "devices": enriched,
     }
+
+
+@app.post("/api/fleet/rename")
+async def rename_fleet_device(req: FleetRenameRequest, user: str = Depends(require_auth)):
+    dev_id = req.device_id.strip().lower()
+    lbl = req.label.strip()[:40]
+    if not dev_id:
+        raise HTTPException(status_code=400, detail="device_id required")
+    if lbl:
+        device_labels[dev_id] = lbl
+    else:
+        device_labels.pop(dev_id, None)
+    if dev_id in device_registry:
+        device_registry[dev_id]["label"] = lbl
+    await _redis_set_json("device_labels", device_labels)
+    return {"status": "ok", "device_id": dev_id, "label": lbl}
 
 
 @app.post("/api/device/heartbeat")
@@ -715,7 +761,9 @@ async def switch_agent(req: AgentSwitchRequest, user: str = Depends(require_auth
         "system_instruction": _build_persona_instruction(payload),
     })
     transcripts.clear()
+    device_personas.clear()
     device_resumption_handles.clear()
+    await _redis_set_json("device_personas", device_personas)
 
     logger.info(
         f"🧹 [Persona] Deleted '{old_name}' & loaded '{active_persona['name']}' "
@@ -906,6 +954,7 @@ async def websocket_audio_endpoint(websocket: WebSocket):
     active_speaker_sockets[device_id] = websocket
     device_registry[device_id] = {
         "device_id": device_id,
+        "label": device_labels.get(device_id, ""),
         "ip": client_host,
         "mac": mac_addr,
         "codec": "adpcm" if use_adpcm else "pcm",

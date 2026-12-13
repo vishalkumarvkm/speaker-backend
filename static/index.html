@@ -17,6 +17,7 @@
       --amber: #ff9f0a;
     }
     * { box-sizing: border-box; }
+    html, body { overflow-x: hidden; }
     body {
       margin: 0;
       font-family: -apple-system, BlinkMacSystemFont, "SF Pro Display", "SF Pro Text", "Inter", system-ui, sans-serif;
@@ -283,7 +284,7 @@
     }
     .grid {
       display: grid;
-      grid-template-columns: repeat(auto-fill, minmax(310px, 1fr));
+      grid-template-columns: repeat(auto-fill, minmax(min(100%, 280px), 1fr));
       gap: 16px;
     }
     .card {
@@ -433,6 +434,157 @@
     .login-err.show { display: block; }
     #appView { display: none; }
     #appView.show { display: block; }
+    .app-shell {
+      display: flex;
+      min-height: calc(100vh - 56px);
+      align-items: flex-start;
+    }
+    .sidebar {
+      width: 296px;
+      flex-shrink: 0;
+      position: sticky;
+      top: 56px;
+      height: calc(100vh - 56px);
+      overflow-y: auto;
+      background: #fff;
+      border-right: 1px solid rgba(0, 0, 0, 0.08);
+      padding: 18px 14px 28px;
+      display: flex;
+      flex-direction: column;
+      gap: 20px;
+    }
+    .sb-title {
+      font-size: 11px;
+      font-weight: 700;
+      text-transform: uppercase;
+      letter-spacing: 0.06em;
+      color: var(--muted);
+      margin: 0 0 8px 4px;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+    }
+    .sb-list {
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+    }
+    .sb-dev {
+      border: 1px solid rgba(0, 0, 0, 0.08);
+      background: var(--bg);
+      border-radius: 14px;
+      padding: 10px 12px;
+      cursor: pointer;
+      transition: border-color 0.15s ease, background 0.15s ease;
+    }
+    .sb-dev:hover { border-color: rgba(0, 113, 227, 0.4); }
+    .sb-dev.active {
+      background: rgba(0, 113, 227, 0.06);
+      border-color: var(--blue);
+    }
+    .sb-dev-top {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 6px;
+    }
+    .sb-dev-name {
+      display: flex;
+      align-items: center;
+      gap: 7px;
+      font-size: 13px;
+      font-weight: 700;
+      min-width: 0;
+    }
+    .sb-dev-name span:last-child {
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+    }
+    .sb-dev-meta {
+      margin-top: 4px;
+      font-size: 11px;
+      color: var(--muted);
+      display: flex;
+      flex-wrap: wrap;
+      gap: 6px;
+    }
+    .sb-dev-agent {
+      margin-top: 6px;
+      font-size: 11px;
+      font-weight: 600;
+      color: var(--blue);
+    }
+    .sb-rename {
+      border: 0;
+      background: transparent;
+      color: var(--muted);
+      cursor: pointer;
+      font-size: 12px;
+      padding: 2px 5px;
+      border-radius: 6px;
+    }
+    .sb-rename:hover { background: rgba(0, 0, 0, 0.06); color: var(--ink); }
+    .sb-feed {
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+    }
+    .sb-msg {
+      background: var(--bg);
+      border-radius: 12px;
+      padding: 9px 11px;
+      font-size: 12px;
+      line-height: 1.4;
+    }
+    .sb-msg-role {
+      font-size: 11px;
+      font-weight: 700;
+      color: var(--blue);
+      margin-bottom: 2px;
+    }
+    .sb-msg.user .sb-msg-role { color: #16a34a; }
+    .main-area {
+      flex: 1;
+      min-width: 0;
+    }
+    .sb-toggle { display: none; }
+    .sb-backdrop {
+      display: none;
+      position: fixed;
+      inset: 0;
+      z-index: 44;
+      background: rgba(0, 0, 0, 0.35);
+      backdrop-filter: blur(2px);
+    }
+    .sb-backdrop.show { display: block; }
+    @media (max-width: 900px) {
+      .sb-toggle { display: inline-flex; }
+      .sidebar {
+        position: fixed;
+        left: 0;
+        top: 56px;
+        height: calc(100dvh - 56px);
+        width: min(86vw, 310px);
+        z-index: 45;
+        transform: translateX(-100%);
+        transition: transform 0.2s ease;
+        box-shadow: 12px 0 32px rgba(0, 0, 0, 0.14);
+      }
+      .sidebar.open { transform: translateX(0); }
+    }
+    @media (max-width: 700px) {
+      header { height: auto; min-height: 52px; padding: 8px 0; }
+      .nav-inner { padding: 0 12px; flex-wrap: wrap; gap: 8px; }
+      .nav-actions { gap: 6px; flex-wrap: wrap; }
+      .nav-actions .btn { padding: 7px 11px; font-size: 12px; }
+      .container { padding: 18px 14px 48px; }
+      .search-input { max-width: 100%; }
+      .card { padding: 16px; border-radius: 18px; }
+      .cam-overlay-bl { bottom: max(12px, env(safe-area-inset-bottom)); left: 10px; font-size: 11px; }
+      .cam-overlay-br { bottom: max(12px, env(safe-area-inset-bottom)); right: 10px; gap: 6px; }
+      .cam-ctrl { height: 34px; padding: 0 11px; font-size: 11px; }
+    }
   </style>
 </head>
 <body>
@@ -460,6 +612,7 @@
   <header>
     <div class="nav-inner">
       <div class="brand-row">
+        <button id="sidebarToggleBtn" class="btn btn-ghost sb-toggle" type="button" style="padding:6px 10px;">☰ Speakers</button>
         <span class="brand">Pravakta</span>
       </div>
       <div class="nav-actions">
@@ -470,31 +623,54 @@
     </div>
   </header>
 
-  <main class="container">
-    <div id="syncBanner" class="banner">
-      <span id="syncBannerIcon" class="dot online"></span>
-      <span id="syncBannerText"></span>
-    </div>
-
-    <div id="cameraWrap" class="camera-wrap">
-      <video id="camVideo" autoplay playsinline muted></video>
-      <canvas id="camCanvas" style="display:none;"></canvas>
-      <div id="facePills" class="cam-overlay-tl"></div>
-      <div class="cam-overlay-bl">
-        <span id="streamDot" class="dot online"></span>
-        <span id="streamText">Live · 1 FPS</span>
+  <div class="app-shell">
+    <div id="sidebarBackdrop" class="sb-backdrop"></div>
+    <aside id="speakerSidebar" class="sidebar" aria-label="Speaker activity">
+      <div>
+        <div class="sb-title">
+          <span>Speakers</span>
+          <span id="onlineBadge">0 online</span>
+        </div>
+        <div id="speakerList" class="sb-list"></div>
       </div>
-      <div class="cam-overlay-br">
-        <button id="flipCamBtn" class="cam-ctrl" type="button">Flip</button>
-        <button id="pauseCamBtn" class="cam-ctrl" type="button">Pause</button>
-        <button id="stopCamBtn" class="cam-ctrl" type="button">Off</button>
-      </div>
-    </div>
 
-    <div id="transcriptBar" class="transcript-bar">
-      <span id="transcriptRole" class="transcript-role"></span>
-      <span id="transcriptText"></span>
-    </div>
+      <div>
+        <div class="sb-title">
+          <span>Live Activity</span>
+          <span id="activeTargetBadge" style="color:#0071e3;">All</span>
+        </div>
+        <div id="sidebarFeed" class="sb-feed">
+          <div class="sb-msg" style="color:var(--muted);">Waiting for speaker conversation...</div>
+        </div>
+      </div>
+    </aside>
+
+    <div class="main-area">
+    <main class="container">
+      <div id="syncBanner" class="banner">
+        <span id="syncBannerIcon" class="dot online"></span>
+        <span id="syncBannerText"></span>
+      </div>
+
+      <div id="cameraWrap" class="camera-wrap">
+        <video id="camVideo" autoplay playsinline muted></video>
+        <canvas id="camCanvas" style="display:none;"></canvas>
+        <div id="facePills" class="cam-overlay-tl"></div>
+        <div class="cam-overlay-bl">
+          <span id="streamDot" class="dot online"></span>
+          <span id="streamText">Live · 1 FPS</span>
+        </div>
+        <div class="cam-overlay-br">
+          <button id="flipCamBtn" class="cam-ctrl" type="button">Flip</button>
+          <button id="pauseCamBtn" class="cam-ctrl" type="button">Pause</button>
+          <button id="stopCamBtn" class="cam-ctrl" type="button">Off</button>
+        </div>
+      </div>
+
+      <div id="transcriptBar" class="transcript-bar" style="display:none !important;">
+        <span id="transcriptRole" class="transcript-role"></span>
+        <span id="transcriptText"></span>
+      </div>
 
     <div class="lib-head">
       <div>
@@ -507,7 +683,9 @@
     <div id="industryBar" class="industries"></div>
     <div id="countLine" class="count-line">Loading agents...</div>
     <div id="agentsGrid" class="grid"></div>
-  </main>
+    </main>
+    </div>
+  </div>
   </div>
 
   <script>
@@ -539,6 +717,8 @@
     let activeAgentName = "Pravakta Voice AI";
     let prevVoiceAgentId = "Pravakta";
     let loadingAgentId = null;
+    let selectedSpeakerId = "__all__";
+    let fleetDevices = [];
 
     const backendUrl =
       location.hostname.includes("pravakta.ai") || location.hostname === "localhost" || location.hostname === "127.0.0.1"
@@ -569,29 +749,148 @@
         const res = await fetch(`${httpBase}/api/status`);
         if (!res.ok) throw new Error("offline");
         const data = await res.json();
-        if (data.active_agent && data.active_agent.id) {
-          activeAgentId = data.active_agent.id;
-          activeAgentName = data.active_agent.name || activeAgentId;
-          renderAgents();
+        const dRes = await fetch(`${httpBase}/api/devices`, { credentials: "include" });
+        if (dRes.ok) {
+          const dData = await dRes.json();
+          fleetDevices = dData.devices || [];
+          renderSpeakerSelect();
         }
-        const tRes = await fetch(`${httpBase}/api/transcripts?limit=4`);
+        if (selectedSpeakerId === "__all__") {
+          if (data.active_agent && data.active_agent.id) {
+            activeAgentId = data.active_agent.id;
+            activeAgentName = data.active_agent.name || activeAgentId;
+            renderAgents();
+          }
+        } else {
+          const dev = fleetDevices.find((d) => d.device_id === selectedSpeakerId);
+          if (dev && dev.assigned_agent && dev.assigned_agent.id) {
+            activeAgentId = dev.assigned_agent.id;
+            activeAgentName = dev.assigned_agent.name || activeAgentId;
+            renderAgents();
+          }
+        }
+        const tRes = await fetch(`${httpBase}/api/transcripts?limit=6`, { credentials: "include" });
         if (tRes.ok) {
           const tData = await tRes.json();
-          const list = tData.transcripts || [];
-          if (list.length) {
-            const last = list[list.length - 1];
-            $("transcriptRole").textContent = last.role === "gemini" ? `${activeAgentName}:` : "You:";
-            $("transcriptText").textContent = last.text;
-            $("transcriptBar").classList.add("show");
-          } else {
-            $("transcriptBar").classList.remove("show");
-            $("transcriptText").textContent = "";
-          }
+          const list = Array.isArray(tData) ? tData : (tData.transcripts || []);
+          renderSidebarFeed(list);
         }
       } catch {
         // Backend unreachable
       }
     }
+
+    function renderSidebarFeed(list) {
+      const feed = $("sidebarFeed");
+      if (!feed) return;
+      if (!list || !list.length) {
+        feed.innerHTML = `<div class="sb-msg" style="color:var(--muted);">Waiting for speaker conversation...</div>`;
+        return;
+      }
+      feed.innerHTML = "";
+      list.slice(-6).reverse().forEach((item) => {
+        const div = document.createElement("div");
+        div.className = `sb-msg ${item.role === "user" ? "user" : ""}`;
+        const who = item.role === "gemini" ? activeAgentName : "User";
+        const tm = item.time ? ` · ${item.time}` : "";
+        div.innerHTML = `<div class="sb-msg-role">${who}${tm}</div><div></div>`;
+        div.lastChild.textContent = item.text;
+        feed.appendChild(div);
+      });
+    }
+
+    async function renameDevice(deviceId, currentLabel) {
+      const nextLabel = prompt("Enter a friendly name for this speaker (e.g. Reception, Lobby):", currentLabel || "");
+      if (nextLabel === null) return;
+      try {
+        const res = await fetch(`${getUrls().httpBase}/api/fleet/rename`, {
+          method: "POST",
+          credentials: "include",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ device_id: deviceId, label: nextLabel.trim() })
+        });
+        if (res.ok) {
+          showBanner(`Renamed speaker to "${nextLabel.trim() || deviceId}"`);
+          checkServer();
+        }
+      } catch {}
+    }
+
+    function renderSpeakerSelect() {
+      const listEl = $("speakerList");
+      const badge = $("onlineBadge");
+      const targetBadge = $("activeTargetBadge");
+      if (!listEl) return;
+
+      const onlineCount = fleetDevices.filter((d) => d.online).length;
+      if (badge) badge.textContent = `${onlineCount} online`;
+      if (selectedSpeakerId !== "__all__" && !fleetDevices.some((d) => d.device_id === selectedSpeakerId)) {
+        selectedSpeakerId = "__all__";
+      }
+      if (targetBadge) {
+        const selDev = fleetDevices.find((d) => d.device_id === selectedSpeakerId);
+        targetBadge.textContent = selectedSpeakerId === "__all__" ? "All" : (selDev?.label || selectedSpeakerId);
+      }
+
+      listEl.innerHTML = "";
+
+      const allCard = document.createElement("div");
+      allCard.className = `sb-dev${selectedSpeakerId === "__all__" ? " active" : ""}`;
+      allCard.innerHTML = `
+        <div class="sb-dev-top">
+          <div class="sb-dev-name"><span class="dot ${onlineCount > 0 ? "online" : "offline"}"></span><span>All Speakers</span></div>
+        </div>
+        <div class="sb-dev-meta"><span>${fleetDevices.length} registered · ${onlineCount} online</span></div>
+      `;
+      allCard.onclick = () => {
+        selectedSpeakerId = "__all__";
+        closeMobileSidebar();
+        renderSpeakerSelect();
+        checkServer();
+      };
+      listEl.appendChild(allCard);
+
+      fleetDevices.forEach((d) => {
+        const card = document.createElement("div");
+        card.className = `sb-dev${selectedSpeakerId === d.device_id ? " active" : ""}`;
+        const name = d.label ? d.label : d.device_id;
+        const ag = d.assigned_agent && d.assigned_agent.name ? d.assigned_agent.name : "Pravakta Voice AI";
+        const metaParts = [d.online ? "Online" : "Offline"];
+        if (d.ssid) metaParts.push(d.ssid);
+        if (d.rssi !== undefined && d.rssi !== null) metaParts.push(`${d.rssi} dBm`);
+        if (d.codec) metaParts.push(d.codec.toUpperCase());
+        card.innerHTML = `
+          <div class="sb-dev-top">
+            <div class="sb-dev-name"><span class="dot ${d.online ? "online" : "offline"}"></span><span>${name}</span></div>
+            <button type="button" class="sb-rename" title="Rename speaker">✎</button>
+          </div>
+          <div class="sb-dev-meta"><span>${metaParts.join(" · ")}</span></div>
+          <div class="sb-dev-agent">${ag}</div>
+        `;
+        card.querySelector(".sb-rename").onclick = (ev) => {
+          ev.stopPropagation();
+          renameDevice(d.device_id, d.label || "");
+        };
+        card.onclick = () => {
+          selectedSpeakerId = d.device_id;
+          closeMobileSidebar();
+          renderSpeakerSelect();
+          checkServer();
+        };
+        listEl.appendChild(card);
+      });
+    }
+
+    function closeMobileSidebar() {
+      $("speakerSidebar").classList.remove("open");
+      $("sidebarBackdrop").classList.remove("show");
+    }
+
+    $("sidebarToggleBtn").onclick = () => {
+      const open = $("speakerSidebar").classList.toggle("open");
+      $("sidebarBackdrop").classList.toggle("show", open);
+    };
+    $("sidebarBackdrop").onclick = closeMobileSidebar;
 
     async function loadAgentOnSpeaker(agent) {
       if (loadingAgentId) return;
@@ -604,20 +903,32 @@
       $("transcriptBar").classList.remove("show");
       $("transcriptText").textContent = "";
       renderAgents();
-      showBanner(`Loading ${agent.name} onto speaker...`, true);
+      const targetLabel = selectedSpeakerId === "__all__"
+        ? "all speakers"
+        : ((fleetDevices.find((d) => d.device_id === selectedSpeakerId)?.label) || selectedSpeakerId);
+      showBanner(`Loading ${agent.name} onto ${targetLabel}...`, true);
       const { httpBase } = getUrls();
       try {
-        const res = await fetch(`${httpBase}/api/agent`, {
+        const isSingle = selectedSpeakerId !== "__all__";
+        const endpoint = isSingle ? `${httpBase}/api/fleet/assign` : `${httpBase}/api/agent`;
+        const payload = isSingle ? { device_id: selectedSpeakerId, agent_id: agent.id } : { id: agent.id };
+        const res = await fetch(endpoint, {
           method: "POST",
+          credentials: "include",
           headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ id: agent.id })
+          body: JSON.stringify(payload)
         });
+        if (res.status === 401) {
+          showLoginScreen();
+          return;
+        }
         if (res.ok) {
           const data = await res.json();
+          const connected = isSingle ? data.device_connected : data.speaker_connected;
           showBanner(
-            data.speaker_connected
-              ? `${agent.name} is now live on your speaker`
-              : `${agent.name} queued — will speak as soon as speaker connects`
+            connected
+              ? `${agent.name} is now live on ${targetLabel}`
+              : `${agent.name} queued for ${targetLabel} — will speak on connect`
           );
           checkServer();
         } else {
