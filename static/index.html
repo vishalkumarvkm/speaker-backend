@@ -525,25 +525,23 @@
       border-radius: 6px;
     }
     .sb-rename:hover { background: rgba(0, 0, 0, 0.06); color: var(--ink); }
-    .sb-feed {
+    .sb-dev-foot {
+      margin-top: 8px;
       display: flex;
-      flex-direction: column;
+      align-items: center;
+      justify-content: space-between;
       gap: 8px;
     }
-    .sb-msg {
-      background: var(--bg);
-      border-radius: 12px;
-      padding: 9px 11px;
-      font-size: 12px;
-      line-height: 1.4;
-    }
-    .sb-msg-role {
+    .sb-toggle-btn {
+      border: 0;
+      border-radius: 999px;
+      padding: 4px 10px;
       font-size: 11px;
-      font-weight: 700;
-      color: var(--blue);
-      margin-bottom: 2px;
+      font-weight: 600;
+      cursor: pointer;
     }
-    .sb-msg.user .sb-msg-role { color: #16a34a; }
+    .sb-toggle-btn.on { background: rgba(48, 209, 88, 0.16); color: #15803d; }
+    .sb-toggle-btn.off { background: rgba(255, 69, 58, 0.14); color: #b91c1c; }
     .main-area {
       flex: 1;
       min-width: 0;
@@ -625,23 +623,13 @@
 
   <div class="app-shell">
     <div id="sidebarBackdrop" class="sb-backdrop"></div>
-    <aside id="speakerSidebar" class="sidebar" aria-label="Speaker activity">
+    <aside id="speakerSidebar" class="sidebar" aria-label="Speakers">
       <div>
         <div class="sb-title">
           <span>Speakers</span>
           <span id="onlineBadge">0 online</span>
         </div>
         <div id="speakerList" class="sb-list"></div>
-      </div>
-
-      <div>
-        <div class="sb-title">
-          <span>Live Activity</span>
-          <span id="activeTargetBadge" style="color:#0071e3;">All</span>
-        </div>
-        <div id="sidebarFeed" class="sb-feed">
-          <div class="sb-msg" style="color:var(--muted);">Waiting for speaker conversation...</div>
-        </div>
       </div>
     </aside>
 
@@ -653,24 +641,6 @@
       </div>
 
       <div id="cameraWrap" class="camera-wrap">
-        <video id="camVideo" autoplay playsinline muted></video>
-        <canvas id="camCanvas" style="display:none;"></canvas>
-        <div id="facePills" class="cam-overlay-tl"></div>
-        <div class="cam-overlay-bl">
-          <span id="streamDot" class="dot online"></span>
-          <span id="streamText">Live · 1 FPS</span>
-        </div>
-        <div class="cam-overlay-br">
-          <button id="flipCamBtn" class="cam-ctrl" type="button">Flip</button>
-          <button id="pauseCamBtn" class="cam-ctrl" type="button">Pause</button>
-          <button id="stopCamBtn" class="cam-ctrl" type="button">Off</button>
-        </div>
-      </div>
-
-      <div id="transcriptBar" class="transcript-bar" style="display:none !important;">
-        <span id="transcriptRole" class="transcript-role"></span>
-        <span id="transcriptText"></span>
-      </div>
 
     <div class="lib-head">
       <div>
@@ -769,34 +739,24 @@
             renderAgents();
           }
         }
-        const tRes = await fetch(`${httpBase}/api/transcripts?limit=6`, { credentials: "include" });
-        if (tRes.ok) {
-          const tData = await tRes.json();
-          const list = Array.isArray(tData) ? tData : (tData.transcripts || []);
-          renderSidebarFeed(list);
-        }
       } catch {
         // Backend unreachable
       }
     }
 
-    function renderSidebarFeed(list) {
-      const feed = $("sidebarFeed");
-      if (!feed) return;
-      if (!list || !list.length) {
-        feed.innerHTML = `<div class="sb-msg" style="color:var(--muted);">Waiting for speaker conversation...</div>`;
-        return;
-      }
-      feed.innerHTML = "";
-      list.slice(-6).reverse().forEach((item) => {
-        const div = document.createElement("div");
-        div.className = `sb-msg ${item.role === "user" ? "user" : ""}`;
-        const who = item.role === "gemini" ? activeAgentName : "User";
-        const tm = item.time ? ` · ${item.time}` : "";
-        div.innerHTML = `<div class="sb-msg-role">${who}${tm}</div><div></div>`;
-        div.lastChild.textContent = item.text;
-        feed.appendChild(div);
-      });
+    async function toggleDeviceActive(deviceId, nextActive) {
+      try {
+        const res = await fetch(`${getUrls().httpBase}/api/fleet/toggle`, {
+          method: "POST",
+          credentials: "include",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ device_id: deviceId, active: nextActive })
+        });
+        if (res.ok) {
+          showBanner(`${deviceId} ${nextActive ? "activated" : "deactivated"}`);
+          checkServer();
+        }
+      } catch {}
     }
 
     async function renameDevice(deviceId, currentLabel) {
@@ -855,6 +815,7 @@
         card.className = `sb-dev${selectedSpeakerId === d.device_id ? " active" : ""}`;
         const name = d.label ? d.label : d.device_id;
         const ag = d.assigned_agent && d.assigned_agent.name ? d.assigned_agent.name : "Pravakta Voice AI";
+        const isActive = d.active !== false;
         const metaParts = [d.online ? "Online" : "Offline"];
         if (d.ssid) metaParts.push(d.ssid);
         if (d.rssi !== undefined && d.rssi !== null) metaParts.push(`${d.rssi} dBm`);
@@ -865,11 +826,18 @@
             <button type="button" class="sb-rename" title="Rename speaker">✎</button>
           </div>
           <div class="sb-dev-meta"><span>${metaParts.join(" · ")}</span></div>
-          <div class="sb-dev-agent">${ag}</div>
+          <div class="sb-dev-foot">
+            <div class="sb-dev-agent" style="margin-top:0;">${ag}</div>
+            <button type="button" class="sb-toggle-btn ${isActive ? "on" : "off"}">${isActive ? "Active" : "Deactivated"}</button>
+          </div>
         `;
         card.querySelector(".sb-rename").onclick = (ev) => {
           ev.stopPropagation();
           renameDevice(d.device_id, d.label || "");
+        };
+        card.querySelector(".sb-toggle-btn").onclick = (ev) => {
+          ev.stopPropagation();
+          toggleDeviceActive(d.device_id, !isActive);
         };
         card.onclick = () => {
           selectedSpeakerId = d.device_id;
@@ -900,8 +868,6 @@
       if (agent.id !== "pravakta-vision-ai") {
         prevVoiceAgentId = agent.id;
       }
-      $("transcriptBar").classList.remove("show");
-      $("transcriptText").textContent = "";
       renderAgents();
       const targetLabel = selectedSpeakerId === "__all__"
         ? "all speakers"
@@ -1101,10 +1067,6 @@
             if (msg.type === "face_recognition") {
               const pills = (msg.recognized || []).map((n) => `<span class="pill" style="background:rgba(255,255,255,0.9);color:#1d1d1f;">✓ ${n}</span>`).join("");
               $("facePills").innerHTML = pills;
-            } else if (msg.type === "transcript") {
-              $("transcriptRole").textContent = msg.role === "gemini" ? `${activeAgentName}:` : "You:";
-              $("transcriptText").textContent = msg.text;
-              $("transcriptBar").classList.add("show");
             }
           } catch {}
         };

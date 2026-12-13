@@ -109,6 +109,7 @@ active_speaker_sockets: dict[str, WebSocket] = {}
 device_registry: dict[str, dict] = {}
 device_personas: dict[str, dict] = {}
 device_labels: dict[str, str] = {}
+disabled_devices: set[str] = set()
 device_resumption_handles: dict[str, str] = {}
 _background_tasks: set[asyncio.Task] = set()
 _client: genai.Client | None = None
@@ -527,6 +528,9 @@ async def lifespan(app: FastAPI):
     saved_labels = await _redis_get_json("device_labels")
     if isinstance(saved_labels, dict):
         device_labels.update(saved_labels)
+    saved_disabled = await _redis_get_json("disabled_devices")
+    if isinstance(saved_disabled, dict) and isinstance(saved_disabled.get("ids"), list):
+        disabled_devices.update(str(x) for x in saved_disabled["ids"])
     saved_tr = await _redis_get_json("transcripts")
     if isinstance(saved_tr, dict) and isinstance(saved_tr.get("items"), list):
         transcripts.restore(saved_tr["items"])
@@ -665,6 +669,11 @@ class FleetRenameRequest(BaseModel):
     label: str
 
 
+class FleetToggleRequest(BaseModel):
+    device_id: str
+    active: bool
+
+
 @app.get("/api/devices")
 def list_devices(user: str = Depends(require_auth)):
     enriched = []
@@ -676,6 +685,7 @@ def list_devices(user: str = Depends(require_auth)):
             **info,
             "label": device_labels.get(dev_id, info.get("label", "")),
             "online": dev_id in active_speaker_sockets,
+            "active": dev_id not in disabled_devices,
             "assigned_agent": {"id": p.get("id", ""), "name": p.get("name", "")},
         })
     for dev_id, lbl in device_labels.items():
@@ -686,12 +696,31 @@ def list_devices(user: str = Depends(require_auth)):
                 "label": lbl,
                 "status": "offline",
                 "online": False,
+                "active": dev_id not in disabled_devices,
                 "assigned_agent": {"id": p.get("id", ""), "name": p.get("name", "")},
             })
     return {
         "connected_count": len(active_speaker_sockets),
         "devices": enriched,
     }
+
+
+@app.post("/api/fleet/toggle")
+async def toggle_fleet_device(req: FleetToggleRequest, user: str = Depends(require_auth)):
+    dev_id = req.device_id.strip().lower()
+    if not dev_id:
+        raise HTTPException(status_code=400, detail="device_id required")
+    if req.active:
+        disabled_devices.discard(dev_id)
+    else:
+        disabled_devices.add(dev_id)
+        device_resumption_handles.pop(dev_id, None)
+    await _redis_set_json("disabled_devices", {"ids": sorted(disabled_devices)})
+    ev = _device_restart_events.get(dev_id)
+    if ev:
+        ev.set()
+    logger.info(f"🔌 [Fleet] Device '{dev_id}' {'ACTIVATED' if req.active else 'DEACTIVATED'}")
+    return {"status": "ok", "device_id": dev_id, "active": dev_id not in disabled_devices}
 
 
 @app.post("/api/fleet/rename")
@@ -979,6 +1008,22 @@ async def websocket_audio_endpoint(websocket: WebSocket):
             restart_event.clear()
             registered = False
             adpcm_out_state = None
+            if device_id in disabled_devices:
+                logger.info(f"⏸️ [Fleet] Device '{device_id}' is deactivated; waiting to resume...")
+                while device_id in disabled_devices:
+                    drain_task = asyncio.create_task(websocket.receive())
+                    wake_task = asyncio.create_task(restart_event.wait())
+                    done, pending = await asyncio.wait({drain_task, wake_task}, return_when=asyncio.FIRST_COMPLETED)
+                    for t in pending:
+                        t.cancel()
+                    await asyncio.gather(*pending, return_exceptions=True)
+                    if drain_task in done:
+                        msg = drain_task.result()
+                        if msg.get("type") == "websocket.disconnect":
+                            return
+                    if restart_event.is_set():
+                        restart_event.clear()
+                logger.info(f"▶️ [Fleet] Device '{device_id}' reactivated; opening Gemini session.")
             cur_persona = get_device_persona(device_id)
             try:
                 async with get_client().aio.live.connect(
