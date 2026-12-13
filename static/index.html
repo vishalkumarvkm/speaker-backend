@@ -17,7 +17,7 @@
       --amber: #ff9f0a;
     }
     * { box-sizing: border-box; }
-    html, body { overflow-x: hidden; }
+    html, body { overflow-x: clip; }
     body {
       margin: 0;
       font-family: -apple-system, BlinkMacSystemFont, "SF Pro Display", "SF Pro Text", "Inter", system-ui, sans-serif;
@@ -35,10 +35,9 @@
       border-bottom: 1px solid rgba(0, 0, 0, 0.08);
     }
     .nav-inner {
-      max-width: 1080px;
+      width: 100%;
       height: 100%;
-      margin: 0 auto;
-      padding: 0 20px;
+      padding: 0 24px;
       display: flex;
       align-items: center;
       justify-content: space-between;
@@ -452,6 +451,14 @@
       display: flex;
       flex-direction: column;
       gap: 20px;
+      transition: width 0.2s ease, padding 0.2s ease, border-color 0.2s ease, transform 0.2s ease;
+    }
+    .sidebar.collapsed {
+      width: 0;
+      padding-left: 0;
+      padding-right: 0;
+      border-right-color: transparent;
+      overflow: hidden;
     }
     .sb-title {
       font-size: 11px;
@@ -546,7 +553,18 @@
       flex: 1;
       min-width: 0;
     }
-    .sb-toggle { display: none; }
+    .sb-toggle { display: inline-flex; }
+    .sb-close {
+      background: transparent;
+      border: none;
+      color: var(--muted);
+      cursor: pointer;
+      font-size: 15px;
+      line-height: 1;
+      padding: 2px 6px;
+      border-radius: 6px;
+    }
+    .sb-close:hover { background: rgba(0, 0, 0, 0.06); color: var(--ink); }
     .sb-backdrop {
       display: none;
       position: fixed;
@@ -557,16 +575,17 @@
     }
     .sb-backdrop.show { display: block; }
     @media (max-width: 900px) {
-      .sb-toggle { display: inline-flex; }
-      .sidebar {
+      .sidebar, .sidebar.collapsed {
         position: fixed;
         left: 0;
         top: 56px;
         height: calc(100dvh - 56px);
         width: min(86vw, 310px);
+        padding: 18px 14px 28px;
+        border-right: 1px solid rgba(0, 0, 0, 0.08);
+        overflow-y: auto;
         z-index: 45;
         transform: translateX(-100%);
-        transition: transform 0.2s ease;
         box-shadow: 12px 0 32px rgba(0, 0, 0, 0.14);
       }
       .sidebar.open { transform: translateX(0); }
@@ -627,7 +646,10 @@
       <div>
         <div class="sb-title">
           <span>Speakers</span>
-          <span id="onlineBadge">0 online</span>
+          <span style="display:flex;align-items:center;gap:8px;">
+            <span id="onlineBadge">0 online</span>
+            <button id="sidebarCloseBtn" class="sb-close" type="button" title="Close sidebar">✕</button>
+          </span>
         </div>
         <div id="speakerList" class="sb-list"></div>
       </div>
@@ -641,6 +663,19 @@
       </div>
 
       <div id="cameraWrap" class="camera-wrap">
+        <video id="camVideo" autoplay playsinline muted></video>
+        <canvas id="camCanvas" style="display:none;"></canvas>
+        <div id="facePills" class="cam-overlay-tl"></div>
+        <div class="cam-overlay-bl">
+          <span id="streamDot" class="dot online"></span>
+          <span id="streamText">Live · 1 FPS</span>
+        </div>
+        <div class="cam-overlay-br">
+          <button id="flipCamBtn" class="cam-ctrl" type="button">Flip</button>
+          <button id="pauseCamBtn" class="cam-ctrl" type="button">Pause</button>
+          <button id="stopCamBtn" class="cam-ctrl" type="button">Off</button>
+        </div>
+      </div>
 
     <div class="lib-head">
       <div>
@@ -691,14 +726,38 @@
     let fleetDevices = [];
 
     const backendUrl =
-      location.hostname.includes("pravakta.ai") || location.hostname === "localhost" || location.hostname === "127.0.0.1"
-        ? location.origin
-        : "https://hardware.pravakta.ai";
+      location.protocol === "file:" ? "https://hardware.pravakta.ai" : location.origin;
+
+    function getAuthToken() {
+      try { return localStorage.getItem("pravakta_token") || ""; } catch { return ""; }
+    }
+
+    function setAuthToken(tok) {
+      try {
+        if (tok) localStorage.setItem("pravakta_token", tok);
+        else localStorage.removeItem("pravakta_token");
+      } catch {}
+    }
+
+    function authFetch(url, options = {}) {
+      const headers = new Headers(options.headers || {});
+      const tok = getAuthToken();
+      if (tok && !headers.has("Authorization")) {
+        headers.set("Authorization", `Bearer ${tok}`);
+      }
+      return fetch(url, {
+        ...options,
+        credentials: "include",
+        headers
+      });
+    }
 
     function getUrls() {
       const httpBase = backendUrl.trim().replace(/\/+$/, "");
       const wsBase = httpBase.replace(/^http(s?):\/\//i, "ws$1://");
-      return { httpBase, wsCameraUrl: `${wsBase}/ws/camera` };
+      const tok = getAuthToken();
+      const wsCameraUrl = tok ? `${wsBase}/ws/camera?token=${encodeURIComponent(tok)}` : `${wsBase}/ws/camera`;
+      return { httpBase, wsCameraUrl };
     }
 
     const $ = (id) => document.getElementById(id);
@@ -719,7 +778,7 @@
         const res = await fetch(`${httpBase}/api/status`);
         if (!res.ok) throw new Error("offline");
         const data = await res.json();
-        const dRes = await fetch(`${httpBase}/api/devices`, { credentials: "include" });
+        const dRes = await authFetch(`${httpBase}/api/devices`);
         if (dRes.ok) {
           const dData = await dRes.json();
           fleetDevices = dData.devices || [];
@@ -746,9 +805,8 @@
 
     async function toggleDeviceActive(deviceId, nextActive) {
       try {
-        const res = await fetch(`${getUrls().httpBase}/api/fleet/toggle`, {
+        const res = await authFetch(`${getUrls().httpBase}/api/fleet/toggle`, {
           method: "POST",
-          credentials: "include",
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify({ device_id: deviceId, active: nextActive })
         });
@@ -763,9 +821,8 @@
       const nextLabel = prompt("Enter a friendly name for this speaker (e.g. Reception, Lobby):", currentLabel || "");
       if (nextLabel === null) return;
       try {
-        const res = await fetch(`${getUrls().httpBase}/api/fleet/rename`, {
+        const res = await authFetch(`${getUrls().httpBase}/api/fleet/rename`, {
           method: "POST",
-          credentials: "include",
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify({ device_id: deviceId, label: nextLabel.trim() })
         });
@@ -855,8 +912,19 @@
     }
 
     $("sidebarToggleBtn").onclick = () => {
-      const open = $("speakerSidebar").classList.toggle("open");
-      $("sidebarBackdrop").classList.toggle("show", open);
+      if (window.innerWidth <= 900) {
+        const open = $("speakerSidebar").classList.toggle("open");
+        $("sidebarBackdrop").classList.toggle("show", open);
+      } else {
+        $("speakerSidebar").classList.toggle("collapsed");
+      }
+    };
+    $("sidebarCloseBtn").onclick = () => {
+      if (window.innerWidth <= 900) {
+        closeMobileSidebar();
+      } else {
+        $("speakerSidebar").classList.add("collapsed");
+      }
     };
     $("sidebarBackdrop").onclick = closeMobileSidebar;
 
@@ -878,9 +946,8 @@
         const isSingle = selectedSpeakerId !== "__all__";
         const endpoint = isSingle ? `${httpBase}/api/fleet/assign` : `${httpBase}/api/agent`;
         const payload = isSingle ? { device_id: selectedSpeakerId, agent_id: agent.id } : { id: agent.id };
-        const res = await fetch(endpoint, {
+        const res = await authFetch(endpoint, {
           method: "POST",
-          credentials: "include",
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify(payload)
         });
@@ -1007,15 +1074,15 @@
       if (b64) camWs.send(JSON.stringify({ type: "frame", data: b64, mime_type: "image/jpeg" }));
     }
 
-    function switchSpeakerById(agentId, label) {
+    function switchSpeakerById(agentId, label, announce = "") {
       const { httpBase } = getUrls();
       activeAgentId = agentId;
       activeAgentName = label || agentId;
       renderAgents();
-      fetch(`${httpBase}/api/agent`, {
+      authFetch(`${httpBase}/api/agent`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ id: agentId })
+        body: JSON.stringify({ id: agentId, announce })
       }).then(() => checkServer()).catch(() => {});
     }
 
@@ -1037,7 +1104,7 @@
       camStreaming = false;
       if (restoreVoice && activeAgentId === "pravakta-vision-ai") {
         const prev = allAgents.find((a) => a.id === prevVoiceAgentId);
-        switchSpeakerById(prevVoiceAgentId || "Pravakta", prev ? prev.name : "Pravakta Voice AI");
+        switchSpeakerById(prevVoiceAgentId || "Pravakta", prev ? prev.name : "Pravakta Voice AI", "Vision mode deactivated");
       }
     }
 
@@ -1050,7 +1117,7 @@
         $("camVideo").srcObject = camStream;
         $("cameraWrap").classList.add("active");
         $("camToggleBtn").textContent = "Turn camera off";
-        switchSpeakerById("pravakta-vision-ai", "Pravakta Vision AI");
+        switchSpeakerById("pravakta-vision-ai", "Pravakta Vision AI", "Vision mode activated");
         const { wsCameraUrl } = getUrls();
         camWs = new WebSocket(wsCameraUrl);
         camWs.onopen = () => {
@@ -1109,6 +1176,7 @@
 
     function showLoginScreen() {
       isAuthenticated = false;
+      setAuthToken("");
       clearInterval(pollTimer); pollTimer = null;
       if (camStream) stopCamera(false);
       $("appView").classList.remove("show");
@@ -1119,7 +1187,7 @@
       isAuthenticated = true;
       $("loginView").classList.remove("show");
       $("appView").classList.add("show");
-      fetch(`${getUrls().httpBase}/api/agents`, { credentials: "include" })
+      authFetch(`${getUrls().httpBase}/api/agents`)
         .then((r) => {
           if (r.status === 401) { showLoginScreen(); return Promise.reject(); }
           return r.json();
@@ -1157,6 +1225,8 @@
           errEl.textContent = d.detail || "Invalid username or password";
           errEl.classList.add("show");
         } else {
+          const d = await res.json().catch(() => ({}));
+          if (d.token) setAuthToken(d.token);
           $("loginPass").value = "";
           enterApp();
         }
@@ -1171,12 +1241,12 @@
 
     $("logoutBtn").onclick = async () => {
       try {
-        await fetch(`${getUrls().httpBase}/api/logout`, { method: "POST", credentials: "include" });
+        await authFetch(`${getUrls().httpBase}/api/logout`, { method: "POST" });
       } catch {}
       showLoginScreen();
     };
 
-    fetch(`${getUrls().httpBase}/api/auth/me`, { credentials: "include" })
+    authFetch(`${getUrls().httpBase}/api/auth/me`)
       .then((r) => (r.ok ? enterApp() : showLoginScreen()))
       .catch(() => showLoginScreen());
   </script>

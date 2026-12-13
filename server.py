@@ -95,7 +95,7 @@ ALLOWED_ORIGINS = [
 ] or ["*"]
 
 ADMIN_USERNAME = os.getenv("ADMIN_USERNAME", "admin").strip()
-ADMIN_PASSWORD = os.getenv("ADMIN_PASSWORD", "pravakta123")
+ADMIN_PASSWORD = os.getenv("ADMIN_PASSWORD", "pravakta123").strip()
 AUTH_SECRET = os.getenv("AUTH_SECRET", "").strip() or secrets.token_hex(32)
 AUTH_COOKIE_NAME = "pravakta_session"
 AUTH_TTL_SECONDS = int(os.getenv("AUTH_TTL_SECONDS", str(86400 * 7)))
@@ -611,6 +611,7 @@ class AgentSwitchRequest(BaseModel):
     language: str = ""
     description: str = ""
     greeting: str = ""
+    announce: str = ""
     systemInstruction: str = ""
 
 
@@ -787,6 +788,7 @@ async def switch_agent(req: AgentSwitchRequest, user: str = Depends(require_auth
         "agentRole": payload["agentRole"],
         "voice": voice,
         "greeting": payload["greeting"],
+        "announce": req.announce.strip(),
         "system_instruction": _build_persona_instruction(payload),
     })
     transcripts.clear()
@@ -1040,16 +1042,24 @@ async def websocket_audio_endpoint(websocket: WebSocket):
                         "type": "speaker_status", "speaker_connected": True, "speaker_ip": client_host,
                     })
 
-                    custom_greeting = cur_persona.get("greeting") or ""
-                    greeting = custom_greeting or (
-                        OPENING_VISION_GREETING if vision_coordinator.vision_enabled else OPENING_VOICE_GREETING
-                    )
+                    announce = (cur_persona.get("announce") or "").strip()
+                    if announce:
+                        startup_prompt = (
+                            f"[SYSTEM: Say ONLY these exact words briefly and clearly, nothing else: \"{announce}\"]"
+                        )
+                        cur_persona["announce"] = ""
+                    else:
+                        custom_greeting = cur_persona.get("greeting") or ""
+                        greeting = custom_greeting or (
+                            OPENING_VISION_GREETING if vision_coordinator.vision_enabled else OPENING_VOICE_GREETING
+                        )
+                        startup_prompt = (
+                            f"[SYSTEM: Session started as {cur_persona['name']}. Greet the user warmly right now using this exact vibe: \"{greeting}\"]"
+                        )
                     await session.send_client_content(
                         turns=types.Content(
                             role="user",
-                            parts=[types.Part(
-                                text=f"[SYSTEM: Session started as {cur_persona['name']}. Greet the user warmly right now using this exact vibe: \"{greeting}\"]"
-                            )],
+                            parts=[types.Part(text=startup_prompt)],
                         ),
                         turn_complete=True,
                     )
