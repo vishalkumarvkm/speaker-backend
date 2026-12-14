@@ -940,7 +940,7 @@ def get_transcripts(user: str = Depends(require_auth)):
 # ==============================================================================
 
 LEADS_PATH = os.path.join(
-    os.getenv("FACE_DATA_DIR", os.path.join(BASE_DIR, "face-service", "face_data")),
+    os.getenv("DATA_DIR", os.path.join(BASE_DIR, "data")),
     "leads.jsonl",
 )
 
@@ -983,15 +983,7 @@ async def handle_tool_calls(session, tool_call):
     for fc in tool_call.function_calls:
         args = fc.args or {}
         try:
-            if fc.name == "remember_person":
-                name = (args.get("name") or "").strip()
-                logger.info(f"🪪 [Face] Enrolling person: {name}")
-                result = await vision_coordinator.enroll_last_frame(name)
-            elif fc.name == "forget_person":
-                name = (args.get("name") or "").strip()
-                logger.info(f"🗑️ [Face] Forgetting person: {name}")
-                result = await vision_coordinator.forget_person(name)
-            elif fc.name == "capture_lead_and_send_email":
+            if fc.name == "capture_lead_and_send_email":
                 result = _save_lead(args)
             else:
                 logger.info(f"🔧 [Tool] {fc.name}({args})")
